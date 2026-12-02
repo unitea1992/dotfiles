@@ -9,7 +9,7 @@ args=("$@")
 i=0
 while (( i < ${#args[@]} )); do
   case "${args[i]}" in
-    --no-daemon)
+    --no-daemon|--config=*|-c?*)
       ((i += 1))
       ;;
     -c|--config)
