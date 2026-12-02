@@ -2,6 +2,8 @@
 
 言語とツールは、できるだけ mise（`mise/config.toml`）にまとめる。新しいマシンでは `mise install` の1回でそろう。それ以外は、それぞれの公式の入れ方のまま、ここに一覧だけ書く。
 
+node・pnpm・bun はパッチ版まで固定する。Python・Go・restic は指定したマイナー系列内で更新し、tauri-cli は v2 系を追う。Rust は stable、betterleaks は試験版を含む v2 系を使う。ほかの mise 管理ツールは `latest` を指定する。
+
 `topgrade` 本体はmiseの管理対象だが、更新対象の設定（`~/.config/topgrade.toml`、`~/.config/topgrade.d/`）はmiseでは配布されない。新しいマシンでは必要な更新レシピを選別し、旧機では移設済みツールの更新レシピを外す。
 
 | 入れ方 | ツール | メモ |
