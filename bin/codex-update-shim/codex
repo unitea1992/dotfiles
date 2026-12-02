@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -u
+real_codex="${HOME}/.local/bin/codex"
+if [[ ! -x "$real_codex" ]]; then
+  printf 'codex updater shim: executable not found: %s\n' "$real_codex" >&2
+  exit 127
+fi
+args=("$@")
+i=0
+while (( i < ${#args[@]} )); do
+  case "${args[i]}" in
+    --no-daemon|--config=*|-c?*)
+      ((i += 1))
+      ;;
+    -c|--config)
+      ((i += 2))
+      ;;
+    update)
+      if (( i == ${#args[@]} - 1 )); then
+        exec env -u CODEX_HOME "$real_codex" update
+      fi
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+exec "$real_codex" "$@"

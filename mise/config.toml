@@ -1,8 +1,8 @@
 # 開発機の言語のバージョン。~/.config/mise/config.toml へリンクして使う。
 [tools]
 node = "26.13.1"
-python = "3.15.2"
-go = "1.27.4"
+python = "3.15"
+go = "1.27"
 # mise は既存の rustup / Cargo home を共有する。Rust のCLIやクロスターゲットは維持される。
 rust = { version = "stable", components = ["rust-analyzer", "rust-src"] }
 # プロジェクトの packageManager と同じ版にそろえる。常駐の仕組みが mise の shims から使う。
@@ -12,44 +12,44 @@ bun = "1.4.4"
 
 # 配布元の公式のバイナリを mise で入れるツール。
 # シェルのプロンプト（bash/common.sh が starship init を呼ぶ。設定は starship/starship.toml）。
-starship = "1.27.0"
+starship = "latest"
 # 手で開くシェルで使う道具。
-atuin = "18.25.1"
-eza = "0.23.5"
-bat = "0.26.1"
-fd = "10.5.2"
-yq = "4.54.3"
-just = "1.59.0"
-hyperfine = "2.0.0"
-oha = "1.17.0"
-onefetch = "3.3.0"
-oxipng = "10.2.1"
-taplo = "0.10.0"
-shfmt = "3.14.1"
-actionlint = "1.7.12"
-topgrade = "17.17.0"
-uv = "0.13.10"
-ruff = "0.17.6"
-ty = "0.0.109"
-yt-dlp = "2026.11.23"
-rumdl = "0.3.6"
-restic = "0.19.1"
-cargo-binstall = "1.28.0"
-tauri-cli = "2.12.6"
-ast-grep = "0.51.3"
-gup = "1.10.5"
+atuin = "latest"
+eza = "latest"
+bat = "latest"
+fd = "latest"
+yq = "latest"
+just = "latest"
+hyperfine = "latest"
+oha = "latest"
+onefetch = "latest"
+oxipng = "latest"
+taplo = "latest"
+shfmt = "latest"
+actionlint = "latest"
+topgrade = "latest"
+uv = "latest"
+ruff = "latest"
+ty = "latest"
+yt-dlp = "latest"
+rumdl = "latest"
+restic = "0.19"
+cargo-binstall = "latest"
+tauri-cli = "2"
+ast-grep = "latest"
+gup = "latest"
 # コミット前のフック（git/hooks/pre-commit）が使う。v2 系の試験版を含めて、v2 系の最新を追う。
 betterleaks = { version = "2", prerelease = true }
 # URL の取得と HTML からの抜き出し（スキル ax が使う。配布元の GitHub Releases のバイナリ）。
-"github:yusukebe/ax" = "0.1.25"
+"github:yusukebe/ax" = "latest"
 
 # Python の CLI。mise の pipx の入れ方は、uv があれば uv で入れる。
-"pipx:trafilatura" = "2.4.0"
-"pipx:fonttools" = "4.68.0"
-"pipx:androguard" = "4.1.4"
-"pipx:websockify" = "0.13.0"
-"pipx:gallery-dl" = "1.32.21"
-"pipx:git-filter-repo" = "2.47.0"
+"pipx:trafilatura" = "latest"
+"pipx:fonttools" = "latest"
+"pipx:androguard" = "latest"
+"pipx:websockify" = "latest"
+"pipx:gallery-dl" = "latest"
+"pipx:git-filter-repo" = "latest"
 
 # go install の置き場（GOBIN）は ~/go/bin にそろえる。mise の Go は既定で GOBIN を
 # ツールチェイン自身の bin へ向けるため、そのままだと gup（と topgrade の gup の段）が
