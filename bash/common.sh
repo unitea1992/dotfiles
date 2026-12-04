@@ -9,6 +9,11 @@ if [ -x "$HOME/.local/bin/codex" ]; then
   export PATH="$HOME/.local/libexec/orca-codex-update-shim:$PATH"
 fi
 
+# ツール固有の一時ディレクトリ（/tmp が tmpfs の環境で枯渇しないよう、~/.cache 配下へ退避する）。
+# グローバル TMPDIR は Unix socket のパス長上限やツール互換の副作用を避けるため変更しない。
+export CLAUDE_CODE_TMPDIR="${CLAUDE_CODE_TMPDIR:-$HOME/.cache/claude-code-tmp}"
+export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$HOME/.cache/node-compile-cache}"
+
 # 表示の言語。手で開くシェルと SSH では英語にする（OS を日本語で入れたマシンでも、コマンドの出力とエラーを英語でそろえる）。
 # en_US.UTF-8 のロケールが無いマシンでは何もしない（無いロケールを指すと、道具が警告を出す）。
 if [[ $- == *i* || -n ${SSH_CONNECTION:-} ]] && locale -a 2>/dev/null | grep -qi '^en_US\.utf-\?8$'; then

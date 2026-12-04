@@ -4,8 +4,8 @@
 
 | 場所 | 何か | 実機の場所 |
 | --- | --- | --- |
-| `bash/common.sh` | bash の共通の設定（プロンプト・履歴・別名・PATH） | `~/.bashrc` の最後から読む |
-| `bash/login.sh` | login shell の PATH に mise の shims と Codex update shim を追加する | `~/.profile` の最後から読む（zsh では `~/.zshenv`） |
+| `bash/common.sh` | bash の共通の設定（プロンプト・履歴・別名・PATH・ツール固有の一時ディレクトリ） | `~/.bashrc` の最後から読む |
+| `bash/login.sh` | login shell 用の PATH（mise の shims・Codex update shim）とツール固有の一時ディレクトリを設定する | `~/.profile` の最後から読む（zsh では `~/.zshenv`） |
 | `bin/codex-update-shim/` | Orca から `codex update` を実行できるようにする | `~/.local/libexec/orca-codex-update-shim/` |
 | `git/config` | Git の共通の設定 | `~/.gitconfig` から `[include]` で読む |
 | `git/hooks/pre-commit` | 全リポジトリでコミットの前に [betterleaks](https://github.com/betterleaks/betterleaks) でシークレットの混入をチェックする | `~/.config/git/hooks/pre-commit` |
