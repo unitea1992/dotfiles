@@ -12,4 +12,5 @@
 | security-audit | https://github.com/cloudflare/security-audit-skill | セキュリティの見直し |
 | ax | https://github.com/yusukebe/ax | URL の取得・HTML からの抜き出し（本体の `ax` CLI は `mise/config.toml` で入れる） |
 | xserver | https://developer.xserver.ne.jp/ai/skills/xserver/SKILL.md | エックスサーバーの操作（公式の Claude 向けコネクタもある：https://www.xserver.ne.jp/news_detail.php?view_id=19815） |
+| tsuzuri | https://github.com/MaryCache/tsuzuri | 要件定義・設計から執筆意図・文機能を一文ずつ記録する日本語の文章執筆・レビュー |
 | deja | 履歴資料として保持 | ハーネスへの接続・自動注入は行わない |
