@@ -6,7 +6,7 @@ go = "1.27"
 # mise は既存の rustup / Cargo home を共有する。Rust のCLIやクロスターゲットは維持される。
 rust = { version = "stable", components = ["rust-analyzer", "rust-src"] }
 # プロジェクトの packageManager と同じ版にそろえる。常駐の仕組みが mise の shims から使う。
-pnpm = "12.23.0"
+pnpm = "12.26.0"
 # pi-extensions の依存と検査（bun install・bun run check）。版は pi-extensions の CI と同じ。
 bun = "1.4.5"
 
