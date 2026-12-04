@@ -8,7 +8,7 @@ rust = { version = "stable", components = ["rust-analyzer", "rust-src"] }
 # プロジェクトの packageManager と同じ版にそろえる。常駐の仕組みが mise の shims から使う。
 pnpm = "12.23.0"
 # pi-extensions の依存と検査（bun install・bun run check）。版は pi-extensions の CI と同じ。
-bun = "1.4.4"
+bun = "1.4.5"
 
 # 配布元の公式のバイナリを mise で入れるツール。
 # シェルのプロンプト（bash/common.sh が starship init を呼ぶ。設定は starship/starship.toml）。
