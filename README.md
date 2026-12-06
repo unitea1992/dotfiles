@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | `bash/common.sh` | bash の共通の設定（プロンプト・履歴・別名・PATH・ツール固有の一時ディレクトリ） | `~/.bashrc` の最後から読む |
 | `bash/login.sh` | login shell 用の PATH（mise の shims・Codex update shim）とツール固有の一時ディレクトリを設定する | `~/.profile` の最後から読む（zsh では `~/.zshenv`） |
+| `bin/x-read` | 艦隊共通の X（Twitter）リサーチ CLI。API コスト不要・標準ライブラリのみ。`search`（Yahoo!リアルタイム検索 → FxTwitter）・`account`（FxTwitter RSS → プロフィール API）・`read`（syndication → FxTwitter、スレッド復元・長文全文・`--media` で画像保存）。ログイン・書き込み・一括収集・ポーリングは対象外。テストは `python3 -m unittest discover -s tests` | `~/.local/bin/x-read` |
 | `bin/codex-update-shim/` | Orca から `codex update` を実行できるようにする | `~/.local/libexec/orca-codex-update-shim/` |
 | `git/config` | Git の共通の設定 | `~/.gitconfig` から `[include]` で読む |
 | `git/hooks/pre-commit` | 全リポジトリでコミットの前に [betterleaks](https://github.com/betterleaks/betterleaks) でシークレットの混入をチェックする | `~/.config/git/hooks/pre-commit` |

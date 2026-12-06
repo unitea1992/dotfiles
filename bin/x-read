@@ -1,0 +1,1817 @@
+#!/usr/bin/env python3
+"""x-read: API コスト不要の X（Twitter）リサーチ CLI（Python 3 標準ライブラリのみ）。
+
+艦隊共通の個別調査用。X 公式 API・Grok・Nitter・ログインは使わない。
+
+read サブコマンドのスレッド復元・X Article/ノート全文の再構成・失敗理由の分類・
+添付画像の保存は、nyanshiba/muse-tan の x_thread.py（MIT、元は harness-bonsai の
+OpenCode プラグイン x-thread の移植）を移植元とする。directnet.py と zone.hosts
+（IP 固定・プロキシ迂回）は持ち込まない。
+
+移植元ライセンス（nyanshiba/muse-tan, MIT。原文のまま）:
+
+MIT License
+
+Copyright (c) 2026 nyanshiba
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+終了コード: 0 成功 / 2 引数不正 / 3 read の開始投稿が読めない / 4 全経路が失敗
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import email.utils
+import html as htmlmod
+import http.client
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from typing import NamedTuple
+
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/126.0.0.0 Safari/537.36"
+)
+ALLOWED_HOSTS = frozenset(
+    {
+        "search.yahoo.co.jp",
+        "api.fxtwitter.com",
+        "fxtwitter.com",
+        "cdn.syndication.twimg.com",
+        "x.com",
+        "pbs.twimg.com",
+    }
+)
+HOST_GROUP = {"api.fxtwitter.com": "fxtwitter", "fxtwitter.com": "fxtwitter"}
+MIN_GAP = {
+    "search.yahoo.co.jp": 1.0,
+    "fxtwitter": 1.5,
+    "cdn.syndication.twimg.com": 0.2,
+    "x.com": 0.2,
+    "pbs.twimg.com": 0.2,
+}
+TEXT_MAX_BYTES = 5 * 1024 * 1024
+IMAGE_MAX_BYTES = 15 * 1024 * 1024
+ERROR_MAX_BYTES = 256 * 1024
+TEXT_TIMEOUT = 20
+IMAGE_TIMEOUT = 60
+MAX_REDIRECTS = 5
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+MAX_HOPS = 12
+MAX_UP_WALK = 30
+PAGE_ATTEMPTS = 2
+MEDIA_MAX_FILES = 20
+MAX_LIMIT = 80
+YAHOO_PAGE_SIZE = 40
+YAHOO_URL = "https://search.yahoo.co.jp/realtime/api/v1/pagination"
+FX_API = "https://api.fxtwitter.com"
+SYND_URL = "https://cdn.syndication.twimg.com/tweet-result"
+MEDIA_VARIANTS = ("large", "orig", "small")
+
+HANDLE_RE = re.compile(r"[A-Za-z0-9_]{1,15}")
+ID_RE = re.compile(r"\d{5,25}")
+STATUS_URL_RE = re.compile(
+    r"^https?://(?:www\.|mobile\.|m\.)?(?:x|twitter|fxtwitter|vxtwitter|fixupx|api\.fxtwitter)\.com"
+    r"/([A-Za-z0-9_]{1,15}|i(?:/web)?)/status(?:es)?/(\d{5,25})"
+)
+PROFILE_URL_RE = re.compile(
+    r"^https?://(?:www\.|mobile\.|m\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})/?(?:[?#].*)?$"
+)
+REST_ID_RE = re.compile(r'\\?"rest_id\\?":\\?"(\d{19})\\?"')
+CONVERSATION_RE = re.compile(r"conversationthread-(\d{19})")
+FALLBACK_ID_RE = re.compile(r"\b2\d{18}\b")
+TEXT_RE = re.compile(r'"text":"((?:[^"\\]|\\.)*)"')
+EXPANDED_RE = re.compile(
+    r'"expanded_url":"((?:[^"\\]|\\.)*)"[^{}]{0,240}?"url":"((?:[^"\\]|\\.)*)"'
+)
+MEDIA_PATH_RE = re.compile(r"^/media/([A-Za-z0-9_-]+)(?:\.(jpg|jpeg|png|webp))?$")
+ARTICLE_PREFIX = {
+    "header-one": "## ",
+    "header-two": "## ",
+    "header-three": "### ",
+    "unordered-list-item": "- ",
+    "ordered-list-item": "1. ",
+    "blockquote": "> ",
+}
+
+HELP_EPILOG = """\
+対象外（やらないこと）:
+  X へのログイン・書き込み（投稿・いいね等）・自動の一括収集・定期ポーリングは行わない。
+  公開されている個別の投稿・アカウント・検索結果を、調査のために 1 件ずつ読む用途だけ。
+  削除・非公開・年齢制限・凍結の投稿は読めない。取得した投稿をそのまま記事・告知に再掲しない。
+経路:
+  search : Yahoo!リアルタイム検索 → （失敗か 0 件のときだけ）FxTwitter 検索
+  account: FxTwitter RSS → （失敗か不足のときだけ）FxTwitter プロフィール API
+  read   : syndication + 未ログイン x.com ページ → （429・不通・空のときだけ）FxTwitter 個別投稿 API
+安全境界: 許可ホストの固定リスト・公開 IP 検証・リダイレクト各ホップ再検証・サイズ上限・429 で同一ホスト停止。
+"""
+
+
+class SafeFetchError(Exception):
+    pass
+
+
+class Blocked(SafeFetchError):
+    pass
+
+
+class TransportError(SafeFetchError):
+    pass
+
+
+class TooLarge(TransportError):
+    pass
+
+
+class RateLimited(SafeFetchError):
+    def __init__(self, host: str):
+        super().__init__(f"rate limited: {host}")
+        self.host = host
+
+
+class Response(NamedTuple):
+    status: int
+    headers: dict
+    body: bytes
+
+
+def is_public_ip(ip_str: str) -> bool:
+    if "%" in ip_str:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return is_public_ip(str(addr.ipv4_mapped))
+        if addr.sixtofour is not None and not is_public_ip(str(addr.sixtofour)):
+            return False
+        if addr.teredo is not None and not all(
+            is_public_ip(str(p)) for p in addr.teredo
+        ):
+            return False
+    return (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    )
+
+
+def validate_url(url: str, resolver: Callable | None = None) -> str:
+    if not isinstance(url, str) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        raise Blocked(f"invalid URL: {url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise Blocked(f"disallowed scheme: {parsed.scheme or '<empty>'}")
+    if parsed.username is not None or parsed.password is not None:
+        raise Blocked("userinfo in URL is not allowed")
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_HOSTS:
+        raise Blocked(f"host not allowed: {host or '<empty>'}")
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise Blocked(f"invalid port in URL: {url!r}") from e
+    if port not in (None, 443):
+        raise Blocked(f"port not allowed: {port}")
+    try:
+        infos = (resolver or socket.getaddrinfo)(host, 443, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as e:
+        raise TransportError(f"dns failure for {host}: {e}") from e
+    if not infos:
+        raise TransportError(f"no addresses for {host}")
+    for info in infos:
+        addr = str(info[4][0])
+        if not is_public_ip(addr):
+            raise Blocked(f"non-public address {addr} for {host}")
+    return host
+
+
+def read_limited(stream, max_bytes: int) -> bytes:
+    chunks, total = [], 0
+    while True:
+        chunk = stream.read(min(64 * 1024, max_bytes - total + 1))
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > max_bytes:
+            raise TooLarge(f"response body exceeded {max_bytes} bytes")
+        chunks.append(chunk)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Http:
+    def __init__(
+        self,
+        opener=None,
+        resolver: Callable | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+    ):
+        self.opener = opener or urllib.request.build_opener(
+            urllib.request.ProxyHandler(), _NoRedirect()
+        )
+        self.resolver = resolver
+        self.sleep = sleep
+        self.clock = clock
+        self.limited: set[str] = set()
+        self.next_at: dict[str, float] = {}
+
+    def _pace(self, group: str) -> None:
+        gap = MIN_GAP.get(group, 0.0)
+        wait = self.next_at.get(group, 0.0) - self.clock()
+        if wait > 0:
+            self.sleep(wait)
+        self.next_at[group] = self.clock() + gap
+
+    def get(
+        self,
+        url: str,
+        headers: dict | None = None,
+        max_bytes: int = TEXT_MAX_BYTES,
+        timeout: float = TEXT_TIMEOUT,
+    ) -> Response:
+        req_headers = {"User-Agent": USER_AGENT, **(headers or {})}
+        for _ in range(MAX_REDIRECTS + 1):
+            host = validate_url(url, self.resolver)
+            group = HOST_GROUP.get(host, host)
+            if group in self.limited:
+                raise RateLimited(host)
+            self._pace(group)
+            try:
+                resp = self.opener.open(
+                    urllib.request.Request(url, headers=req_headers), timeout=timeout
+                )
+                with resp:
+                    status = getattr(resp, "status", None) or resp.getcode()
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    declared = resp_headers.get("content-length", "")
+                    if declared.isdigit() and int(declared) > max_bytes:
+                        raise TooLarge(f"Content-Length {declared} exceeds {max_bytes}")
+                    body = read_limited(resp, max_bytes)
+            except urllib.error.HTTPError as e:
+                status = e.code
+                resp_headers = {k.lower(): v for k, v in e.headers.items()}
+                try:
+                    body = e.read(ERROR_MAX_BYTES)
+                except OSError:
+                    body = b""
+                finally:
+                    e.close()
+            except SafeFetchError:
+                raise
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                raise TransportError(str(e)) from e
+            if status == 429:
+                self.limited.add(group)
+            location = resp_headers.get("location", "").strip()
+            if status in REDIRECT_STATUSES and location:
+                url = urllib.parse.urljoin(url, location)
+                continue
+            return Response(status, resp_headers, body)
+        raise TransportError(f"exceeded {MAX_REDIRECTS} redirects")
+
+
+def now_utc() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def to_iso(value) -> str | None:
+    parsed = None
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+        parsed = dt.datetime.fromtimestamp(value, dt.UTC)
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            parsed = email.utils.parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            parsed = None
+        if parsed is None:
+            try:
+                parsed = dt.datetime.fromisoformat(text)
+            except ValueError:
+                try:
+                    parsed = dt.datetime.strptime(text, "%a %b %d %H:%M:%S %z %Y")
+                except ValueError:
+                    parsed = None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.UTC)
+    return parsed.astimezone(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def in_window(post: dict, since: str | None) -> bool:
+    return not since or not post.get("created_at") or post["created_at"] >= since
+
+
+def since_iso(days: int | None) -> str | None:
+    if not days:
+        return None
+    return (now_utc() - dt.timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def as_int(value) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def as_str(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def parse_json(body: bytes):
+    try:
+        return json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        return None
+
+
+def id_key(post_id: str):
+    return (len(post_id), post_id)
+
+
+def route_entry(route: str, ok: bool, count: int = 0, note: str | None = None) -> dict:
+    entry = {"route": route, "ok": ok, "count": count}
+    if note:
+        entry["note"] = note
+    return entry
+
+
+def failure_note(exc_or_status) -> str:
+    if isinstance(exc_or_status, RateLimited):
+        return "rate_limited"
+    if isinstance(exc_or_status, int):
+        return "rate_limited" if exc_or_status == 429 else f"http_{exc_or_status}"
+    return "transport"
+
+
+def dedupe(posts: list) -> list:
+    seen: dict[str, dict] = {}
+    for p in posts:
+        seen.setdefault(p["id"], p)
+    return list(seen.values())
+
+
+def newest_first(posts: list) -> list:
+    return sorted(
+        posts, key=lambda p: (p.get("created_at") or "", id_key(p["id"])), reverse=True
+    )
+
+
+def parse_yahoo(body: bytes) -> list | None:
+    data = parse_json(body)
+    try:
+        entries = data["timeline"]["entry"]
+    except (KeyError, TypeError):
+        return None
+    if not isinstance(entries, list):
+        return None
+    posts = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        handle = as_str(e.get("screenName"))
+        post_id = str(e["id"]) if e.get("id") is not None else ""
+        if not ID_RE.fullmatch(post_id) or not HANDLE_RE.fullmatch(handle):
+            continue
+        text = (
+            as_str(e.get("displayText")).replace("\tSTART\t", "").replace("\tEND\t", "")
+        )
+        for u in e.get("urls") or []:
+            if (
+                isinstance(u, dict)
+                and as_str(u.get("url"))
+                and as_str(u.get("expandedUrl"))
+            ):
+                text = text.replace(u["url"], u["expandedUrl"])
+        kind = (
+            "quote"
+            if e.get("quotedTweet")
+            else "reply"
+            if e.get("inReplyTo")
+            else "repost"
+            if text.startswith("RT @")
+            else "original"
+        )
+        posts.append(
+            {
+                "id": post_id,
+                "author": handle,
+                "created_at": to_iso(e.get("createdAt")),
+                "text": htmlmod.unescape(text),
+                "likes": as_int(e.get("likesCount")),
+                "kind": kind,
+                "url": f"https://x.com/{handle}/status/{post_id}",
+            }
+        )
+    return posts
+
+
+def search_yahoo(http: Http, query: str, limit: int) -> tuple[list, dict]:
+    posts: list = []
+    headers = {
+        "Referer": "https://search.yahoo.co.jp/realtime/search",
+        "Accept": "application/json, text/plain, */*",
+    }
+    pages = -(-limit // YAHOO_PAGE_SIZE)
+    for page in range(pages):
+        params = {"p": query, "results": str(min(YAHOO_PAGE_SIZE, limit - len(posts)))}
+        if page:
+            params["start"] = str(page * YAHOO_PAGE_SIZE + 1)
+        try:
+            resp = http.get(f"{YAHOO_URL}?{urllib.parse.urlencode(params)}", headers)
+        except SafeFetchError as e:
+            return posts, route_entry("yahoo", bool(posts), len(posts), failure_note(e))
+        if resp.status != 200:
+            return posts, route_entry(
+                "yahoo", bool(posts), len(posts), failure_note(resp.status)
+            )
+        batch = parse_yahoo(resp.body)
+        if batch is None:
+            return posts, route_entry("yahoo", bool(posts), len(posts), "shape")
+        posts += batch
+        if len(batch) < YAHOO_PAGE_SIZE:
+            break
+    return dedupe(posts), route_entry("yahoo", True, len(posts))
+
+
+def fx_to_post(s: dict) -> dict | None:
+    if not isinstance(s, dict):
+        return None
+    author = as_str((s.get("author") or {}).get("screen_name"))
+    post_id = as_str(s.get("id"))
+    if not ID_RE.fullmatch(post_id) or not HANDLE_RE.fullmatch(author):
+        return None
+    reposted = as_str((s.get("reposted_by") or {}).get("screen_name"))
+    return {
+        "id": post_id,
+        "author": author,
+        "created_at": to_iso(s.get("created_timestamp")) or to_iso(s.get("created_at")),
+        "text": as_str(s.get("text")),
+        "likes": as_int(s.get("likes")),
+        "kind": "quote"
+        if s.get("quote")
+        else "repost"
+        if reposted and reposted.lower() != author.lower()
+        else "original",
+        "url": f"https://x.com/{author}/status/{post_id}",
+    }
+
+
+def fx_get_json(http: Http, url: str, retry_empty_404: bool = False):
+    resp = http.get(url, {"Accept": "application/json"})
+    data = parse_json(resp.body)
+    empty404 = (
+        resp.status == 404 and isinstance(data, dict) and data.get("results") == []
+    )
+    if empty404 and retry_empty_404:
+        http.sleep(3.0)
+        resp = http.get(url, {"Accept": "application/json"})
+        data = parse_json(resp.body)
+    return resp.status, data
+
+
+def search_fx(http: Http, query: str, limit: int) -> tuple[list, dict]:
+    posts: list = []
+    cursor = ""
+    for _ in range(4):
+        params = {"q": query, "feed": "latest"}
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            status, data = fx_get_json(
+                http, f"{FX_API}/2/search?{urllib.parse.urlencode(params)}", True
+            )
+        except SafeFetchError as e:
+            return posts, route_entry(
+                "fx-search", bool(posts), len(posts), failure_note(e)
+            )
+        if status != 200:
+            return posts, route_entry(
+                "fx-search", bool(posts), len(posts), failure_note(status)
+            )
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            return posts, route_entry("fx-search", bool(posts), len(posts), "shape")
+        batch = [p for p in map(fx_to_post, data["results"]) if p]
+        posts += batch
+        cursor = as_str((data.get("cursor") or {}).get("bottom"))
+        if not cursor or not batch or len(dedupe(posts)) >= limit:
+            break
+    return dedupe(posts), route_entry("fx-search", True, len(posts))
+
+
+def run_search(http: Http, query: str, limit: int, days: int | None) -> dict:
+    since = since_iso(days)
+    routes = []
+    posts, entry = search_yahoo(http, query, limit)
+    routes.append(entry)
+    if not entry["ok"] or not posts:
+        fx_posts, fx_entry = search_fx(http, query, limit)
+        routes.append(fx_entry)
+        posts = fx_posts or posts
+    selected = [p for p in newest_first(dedupe(posts)) if in_window(p, since)][:limit]
+    return {"ok": any(r["ok"] for r in routes), "route": routes, "posts": selected}
+
+
+def strip_html(fragment: str) -> str:
+    text = re.sub(r"<br\s*/?>", "\n", fragment, flags=re.IGNORECASE)
+    text = re.sub(r"</(?:p|blockquote)>", "\n\n", text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", "", text)
+    return re.sub(r"\n{3,}", "\n\n", htmlmod.unescape(text)).strip()
+
+
+def parse_rss(body: bytes, handle: str) -> list | None:
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return None
+    channel = root.find("channel")
+    if channel is None:
+        return None
+    posts = []
+    for item in channel.findall("item"):
+        link = (item.findtext("link") or "").strip()
+        m = STATUS_URL_RE.match(link)
+        if not m or m.group(1).lower() != handle.lower():
+            continue
+        text = (
+            strip_html(item.findtext("description") or "")
+            or (item.findtext("title") or "").strip()
+        )
+        posts.append(
+            {
+                "id": m.group(2),
+                "author": m.group(1),
+                "created_at": to_iso(item.findtext("pubDate")),
+                "text": text,
+                "likes": None,
+                "kind": "original",
+                "url": f"https://x.com/{m.group(1)}/status/{m.group(2)}",
+            }
+        )
+    return posts
+
+
+def account_rss(http: Http, handle: str) -> tuple[list, dict]:
+    try:
+        resp = http.get(
+            f"https://fxtwitter.com/{handle}/feed.xml",
+            {"Accept": "application/rss+xml, application/xml"},
+        )
+    except SafeFetchError as e:
+        return [], route_entry("fx-rss", False, 0, failure_note(e))
+    if resp.status != 200:
+        return [], route_entry("fx-rss", False, 0, failure_note(resp.status))
+    posts = parse_rss(resp.body, handle)
+    if posts is None:
+        return [], route_entry("fx-rss", False, 0, "shape")
+    return posts, route_entry("fx-rss", True, len(posts))
+
+
+def account_profile(
+    http: Http, handle: str, limit: int, since: str | None
+) -> tuple[list, dict]:
+    posts: list = []
+    cursor = ""
+    for _ in range(5):
+        url = f"{FX_API}/2/profile/{handle}/statuses"
+        if cursor:
+            url += "?" + urllib.parse.urlencode({"cursor": cursor})
+        try:
+            status, data = fx_get_json(http, url, True)
+        except SafeFetchError as e:
+            return posts, route_entry(
+                "fx-profile", bool(posts), len(posts), failure_note(e)
+            )
+        if status != 200:
+            return posts, route_entry(
+                "fx-profile", bool(posts), len(posts), failure_note(status)
+            )
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            return posts, route_entry("fx-profile", bool(posts), len(posts), "shape")
+        batch = [
+            p
+            for p in map(fx_to_post, data["results"])
+            if p and p["author"].lower() == handle.lower()
+        ]
+        posts += batch
+        own = dedupe(posts)
+        cursor = as_str((data.get("cursor") or {}).get("bottom"))
+        oldest = min(
+            (p["created_at"] for p in own if p.get("created_at")), default=None
+        )
+        if not cursor or not data["results"]:
+            break
+        if len([p for p in own if in_window(p, since)]) >= limit or (
+            since and oldest and oldest < since
+        ):
+            break
+    return dedupe(posts), route_entry("fx-profile", True, len(posts))
+
+
+def run_account(http: Http, handle: str, limit: int, days: int | None) -> dict:
+    since = since_iso(days)
+    routes = []
+    posts, entry = account_rss(http, handle)
+    routes.append(entry)
+    covered = [p for p in posts if in_window(p, since)]
+    oldest = min((p["created_at"] for p in posts if p.get("created_at")), default=None)
+    window_closed = bool(since and oldest and oldest < since)
+    if not entry["ok"] or (len(covered) < limit and not window_closed):
+        extra, extra_entry = account_profile(http, handle, limit, since)
+        routes.append(extra_entry)
+        posts = dedupe(posts + extra)
+    selected = [p for p in newest_first(dedupe(posts)) if in_window(p, since)][:limit]
+    return {"ok": any(r["ok"] for r in routes), "route": routes, "posts": selected}
+
+
+def photo_descriptor(url: str, width, height, alt) -> dict | None:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() != "pbs.twimg.com":
+        return None
+    if not MEDIA_PATH_RE.match(parsed.path):
+        return None
+    return {
+        "url": f"https://pbs.twimg.com{parsed.path}",
+        "width": as_int(width),
+        "height": as_int(height),
+        "alt": as_str(alt) or None,
+    }
+
+
+def syndication_photos(j) -> list:
+    out = []
+    for m in (j or {}).get("mediaDetails") or []:
+        if not isinstance(m, dict) or m.get("type") != "photo":
+            continue
+        info = m.get("original_info") or {}
+        d = photo_descriptor(
+            as_str(m.get("media_url_https")),
+            info.get("width"),
+            info.get("height"),
+            m.get("ext_alt_text"),
+        )
+        if d:
+            out.append(d)
+    return out
+
+
+def fx_photos(s) -> list:
+    out = []
+    for m in ((s or {}).get("media") or {}).get("photos") or []:
+        if isinstance(m, dict) and m.get("type", "photo") == "photo":
+            d = photo_descriptor(
+                as_str(m.get("url")), m.get("width"), m.get("height"), m.get("altText")
+            )
+            if d:
+                out.append(d)
+    return out
+
+
+def media_request_url(base: str, variant: str) -> str:
+    found = MEDIA_PATH_RE.match(urllib.parse.urlsplit(base).path)
+    has_ext = found.group(2) if found else None
+    query = {"name": variant} if has_ext else {"format": "jpg", "name": variant}
+    return f"{base}?{urllib.parse.urlencode(query)}"
+
+
+def sniff_image_ext(body: bytes) -> str | None:
+    if body.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if body.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if body[:4] == b"RIFF" and body[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def write_image(root: str, name: str, body: bytes) -> str:
+    path = os.path.join(root, name)
+    if os.path.dirname(os.path.realpath(path)) != root:
+        raise Blocked(f"path escapes media dir: {name}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(body)
+    return path
+
+
+def download_media(http: Http, posts: list, out_dir: str, variant: str) -> list:
+    os.makedirs(out_dir, exist_ok=True)
+    root = os.path.realpath(out_dir)
+    notes, failed, count, capped, stopped = [], 0, 0, False, False
+    for p in posts:
+        if not re.fullmatch(r"\d{5,25}", p["id"]):
+            continue
+        saved = []
+        for index, m in enumerate(p.get("media") or [], 1):
+            if stopped:
+                break
+            if count >= MEDIA_MAX_FILES:
+                capped = True
+                break
+            try:
+                resp = http.get(
+                    media_request_url(m["url"], variant),
+                    {"Accept": "image/*,*/*"},
+                    max_bytes=IMAGE_MAX_BYTES,
+                    timeout=IMAGE_TIMEOUT,
+                )
+            except RateLimited:
+                stopped = True
+                failed += 1
+                break
+            except SafeFetchError:
+                failed += 1
+                continue
+            ext = sniff_image_ext(resp.body) if resp.status == 200 else None
+            if not ext:
+                failed += 1
+                continue
+            try:
+                path = write_image(root, f"{p['id']}_{index}.{ext}", resp.body)
+            except (SafeFetchError, OSError):
+                failed += 1
+                continue
+            count += 1
+            m["path"] = path
+            m["variant"] = variant
+            m["bytes"] = len(resp.body)
+            saved.append(path)
+        p["media_files"] = saved
+    if stopped:
+        notes.append("pbs.twimg.com が 429 を返したため、以降の画像取得を止めた")
+    if capped:
+        notes.append(f"画像は {MEDIA_MAX_FILES} 枚で打ち切った")
+    if failed:
+        notes.append(f"{failed} 枚の画像は保存できなかった")
+    return notes
+
+
+def parse_target(text: str) -> tuple[str | None, str] | None:
+    s = text.strip()
+    m = STATUS_URL_RE.match(s)
+    if m:
+        author = m.group(1)
+        return (None if author == "i" or author.startswith("i/") else author), m.group(
+            2
+        )
+    if ID_RE.fullmatch(s):
+        return None, s
+    return None
+
+
+def parse_account_target(text: str) -> str | None:
+    s = text.strip()
+    m = PROFILE_URL_RE.match(s)
+    name = m.group(1) if m else s.lstrip("@")
+    return name if HANDLE_RE.fullmatch(name) else None
+
+
+def classify_failure(kind: str, **extra) -> dict:
+    return {"kind": kind, **extra}
+
+
+def failure_suffix(failure: dict) -> str:
+    kind = failure.get("kind", "")
+    if kind == "tombstone":
+        return f" (reason: tombstone — {failure.get('detail') or 'no reason given'})"
+    if kind.startswith("http_"):
+        return f" (reason: http {failure.get('status')})"
+    if kind == "empty":
+        return " (reason: empty response)"
+    return " (reason: transport error)"
+
+
+def fallbackable(failure: dict) -> bool:
+    return failure.get("kind") in ("http_429", "empty", "transport")
+
+
+class Unavailable(Exception):
+    def __init__(self, failure: dict):
+        super().__init__("start post unavailable")
+        self.failure = failure
+
+
+def syndication_fetch(http: Http, post_id: str) -> tuple[dict | None, dict | None]:
+    try:
+        resp = http.get(
+            f"{SYND_URL}?id={post_id}&lang=en&token=0",
+            {"Accept": "application/json"},
+            timeout=10,
+        )
+    except RateLimited:
+        return None, classify_failure("http_429", status=429)
+    except SafeFetchError:
+        return None, classify_failure("transport")
+    if resp.status != 200:
+        return None, classify_failure(f"http_{resp.status}", status=resp.status)
+    if len(resp.body.strip()) <= 2:
+        return None, classify_failure("empty")
+    data = parse_json(resp.body)
+    if isinstance(data, dict) and data.get("__typename") == "TweetTombstone":
+        inner = (data.get("tombstone") or {}).get("text") or {}
+        return None, classify_failure("tombstone", detail=inner.get("text"))
+    if not isinstance(data, dict) or not as_str(data.get("id_str")).isdigit():
+        return None, classify_failure("transport")
+    return data, None
+
+
+def fetch_page(http: Http, post_id: str, author: str) -> str:
+    if not HANDLE_RE.fullmatch(author) or not post_id.isdigit():
+        return ""
+    try:
+        resp = http.get(
+            f"https://x.com/{author}/status/{post_id}",
+            {
+                "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+                "Accept-Language": "en",
+            },
+        )
+    except RateLimited:
+        raise
+    except SafeFetchError:
+        return ""
+    if resp.status != 200:
+        return ""
+    ctype = resp.headers.get("content-type", "").lower()
+    if ctype and "html" not in ctype:
+        return ""
+    return resp.body.decode("utf-8", "replace")
+
+
+def links_of(j) -> list:
+    out = []
+    entities = (j or {}).get("entities") or {}
+    for e in list(entities.get("urls") or []) + list(entities.get("media") or []):
+        if not isinstance(e, dict):
+            continue
+        expanded = e.get("expanded_url") or e.get("media_url_https")
+        if e.get("url") and expanded:
+            out.append({"tco": e["url"], "url": expanded})
+    return out
+
+
+def expand_links(text: str, links: list) -> str:
+    for link in sorted(links, key=lambda x: -len(x["tco"])):
+        text = text.replace(link["tco"], link["url"])
+    return text
+
+
+def quote_of_payload(q: dict) -> dict | None:
+    qid = as_str(q.get("id_str"))
+    if not qid.isdigit():
+        return None
+    return {
+        "id": qid,
+        "author": as_str((q.get("user") or {}).get("screen_name")) or "?",
+        "favorite_count": as_int(q.get("favorite_count")),
+        "text": as_str(q.get("text")),
+        "links": links_of(q),
+        "media": syndication_photos(q),
+    }
+
+
+def to_tweet(j: dict) -> dict:
+    quote = quote_of_payload(j.get("quoted_tweet") or {})
+    article = j.get("article") or {}
+    return {
+        "id": j["id_str"],
+        "author": as_str((j.get("user") or {}).get("screen_name")) or "?",
+        "created_at": to_iso(j.get("created_at")),
+        "favorite_count": as_int(j.get("favorite_count")),
+        "text": as_str(j.get("text")),
+        "is_note": "note_tweet" in j,
+        "is_article": bool(article),
+        "article_title": article.get("title"),
+        "article_preview": article.get("preview_text"),
+        "full_text": None,
+        "parent": as_str(j.get("in_reply_to_status_id_str")) or None,
+        "quotes": [quote] if quote else [],
+        "links": links_of(j),
+        "media": syndication_photos(j),
+    }
+
+
+def fx_article_markdown(article: dict) -> str | None:
+    blocks = (article.get("content") or {}).get("blocks") or []
+    lines = [
+        ARTICLE_PREFIX.get(b.get("type"), "") + b["text"]
+        for b in blocks
+        if isinstance(b, dict)
+        and b.get("type") != "atomic"
+        and as_str(b.get("text")).strip()
+    ]
+    if not lines:
+        return None
+    title = as_str(article.get("title"))
+    return "\n\n".join(([f"# {title}"] if title else []) + lines)
+
+
+def fx_status_to_tweet(s: dict) -> dict | None:
+    post = fx_to_post(s)
+    if not post:
+        return None
+    article = s.get("article")
+    if not isinstance(article, dict):
+        article = {}
+    replying = s.get("replying_to")
+    parent = as_str(s.get("replying_to_status")) or (
+        as_str(
+            next(
+                (replying[k] for k in ("post", "status_id", "id") if replying.get(k)),
+                "",
+            )
+        )
+        if isinstance(replying, dict)
+        else ""
+    )
+    quote = None
+    q = s.get("quote")
+    qpost = fx_to_post(q) if isinstance(q, dict) else None
+    if qpost:
+        quote = {
+            "id": qpost["id"],
+            "author": qpost["author"],
+            "favorite_count": qpost["likes"],
+            "text": qpost["text"],
+            "links": [],
+            "media": fx_photos(q),
+        }
+    return {
+        "id": post["id"],
+        "author": post["author"],
+        "created_at": post["created_at"],
+        "favorite_count": post["likes"],
+        "text": post["text"],
+        "is_note": bool(s.get("is_note_tweet")),
+        "is_article": bool(article),
+        "article_title": article.get("title"),
+        "article_preview": article.get("preview_text"),
+        "full_text": fx_article_markdown(article) if article else None,
+        "parent": parent if ID_RE.fullmatch(parent) else None,
+        "quotes": [quote] if quote else [],
+        "links": [],
+        "media": fx_photos(s),
+    }
+
+
+def fx_status_fetch(http: Http, post_id: str) -> tuple[dict | None, dict | None]:
+    last: dict = classify_failure("transport")
+    for path, key in (
+        (f"/2/status/{post_id}", "status"),
+        (f"/i/status/{post_id}", "tweet"),
+    ):
+        try:
+            status, data = fx_get_json(http, FX_API + path)
+        except RateLimited:
+            return None, classify_failure("http_429", status=429)
+        except SafeFetchError:
+            last = classify_failure("transport")
+            continue
+        if status == 429:
+            return None, classify_failure("http_429", status=429)
+        if status != 200:
+            last = classify_failure(f"http_{status}", status=status)
+            continue
+        tweet = fx_status_to_tweet(data.get(key)) if isinstance(data, dict) else None
+        if tweet:
+            return tweet, None
+        last = classify_failure("empty")
+    return None, last
+
+
+def norm(s: str) -> str:
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def unescape_page(page: str) -> str:
+    return page.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def json_str(raw: str):
+    try:
+        v = json.loads(f'"{raw}"')
+        return v if isinstance(v, str) else None
+    except ValueError:
+        return None
+
+
+def note_key(text: str) -> str:
+    n = norm(text)
+    n = re.sub(r"\s*https?://t\.co/\w+\s*$", "", n, flags=re.IGNORECASE)
+    return re.sub(r"…\s*$", "", n).strip()[:120]
+
+
+def note_full_text(page: str, truncated: str) -> str | None:
+    texts = []
+    for m in TEXT_RE.finditer(unescape_page(page)):
+        v = json_str(m.group(1))
+        if v is not None and len(v) > len(truncated) + 20:
+            texts.append(v)
+    key = note_key(truncated)
+    starts = [t for t in texts if key and norm(t).startswith(key)]
+    return max(starts, key=len) if starts else None
+
+
+def links_from_page(page: str) -> list:
+    out, seen = [], set()
+    for m in EXPANDED_RE.finditer(unescape_page(page)):
+        url, tco = json_str(m.group(1)), json_str(m.group(2))
+        if url and tco and tco.startswith("https://t.co/") and tco not in seen:
+            seen.add(tco)
+            out.append({"tco": tco, "url": url})
+    return out
+
+
+def candidates_in(page: str, known: set, min_id: str) -> list:
+    found = list(
+        dict.fromkeys(REST_ID_RE.findall(page) + CONVERSATION_RE.findall(page))
+    )
+    if not found:
+        found = list(dict.fromkeys(FALLBACK_ID_RE.findall(page)))
+    return sorted(
+        (c for c in found if id_key(c) > id_key(min_id) and c not in known), key=id_key
+    )
+
+
+def extract_json_array(text: str, start: int):
+    depth, in_str, esc = 0, False, False
+    for i in range(start, len(text)):
+        c = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                in_str = False
+            continue
+        if c == '"':
+            in_str = True
+        elif c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                try:
+                    return json.loads(text[start : i + 1])
+                except ValueError:
+                    return None
+    return None
+
+
+def tolerant_unescape(s: str) -> str:
+    simple = {
+        '"': '"',
+        "\\": "\\",
+        "/": "/",
+        "b": "\b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+    }
+    out, i = [], 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\" and i + 1 < len(s):
+            n = s[i + 1]
+            if n in simple:
+                out.append(simple[n])
+                i += 2
+                continue
+            hexpart = s[i + 2 : i + 6]
+            if (
+                n == "u"
+                and len(hexpart) == 4
+                and all(ch in "0123456789abcdefABCDEF" for ch in hexpart)
+            ):
+                out.append(chr(int(hexpart, 16)))
+                i += 6
+                continue
+            out.append("\\\\" + n)
+            i += 2
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
+def article_blocks_escaped(page: str):
+    m = re.search(r'\\"blocks\\":\[', page)
+    if not m:
+        return None
+    start = m.end() - 1
+    depth, in_str, i = 0, False, start
+    while i < len(page):
+        c = page[i]
+        if c == "\\":
+            if i + 1 < len(page) and page[i + 1] == '"':
+                in_str = not in_str
+            i += 2
+            continue
+        if not in_str:
+            if c == "[":
+                depth += 1
+            elif c == "]":
+                depth -= 1
+                if depth == 0:
+                    try:
+                        return json.loads(tolerant_unescape(page[start : i + 1]))
+                    except ValueError:
+                        return None
+        i += 1
+    return None
+
+
+def article_code_blocks(page: str) -> list:
+    un = unescape_page(page)
+    codes = []
+    for m in re.finditer(r'class="x-article-code group', un):
+        pre_start = un.find("<pre", m.start())
+        pre_end = un.find("</pre>", pre_start) if pre_start >= 0 else -1
+        if pre_start < 0 or pre_end < 0:
+            continue
+        text = htmlmod.unescape(re.sub(r"<[^>]+>", "", un[pre_start:pre_end])).strip()
+        if text and text not in codes:
+            codes.append(text)
+    return codes
+
+
+def article_full_text(page: str, title, preview) -> str | None:
+    un = unescape_page(page)
+    idx = un.find('"content_state"')
+    bidx = un.find('"blocks":', idx) if idx >= 0 else -1
+    start = un.find("[", bidx) if bidx >= 0 else -1
+    blocks = extract_json_array(un, start) if start >= 0 else None
+    blocks = blocks or article_blocks_escaped(page)
+    if not blocks:
+        return None
+    parts: list[tuple[str, str]] = []
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        btype, text = b.get("type") or "unstyled", b.get("text") or ""
+        if btype == "atomic":
+            parts.append(("atomic", ""))
+        elif text.strip():
+            parts.append(("text", f"## {text}" if btype.startswith("header") else text))
+    texts = [v for kind, v in parts if kind == "text"]
+    if not texts:
+        return None
+    if preview:
+        plain = re.sub(r"^## ", "", "\n\n".join(texts), flags=re.MULTILINE)
+        if not norm(plain).startswith(norm(preview)[:40]):
+            return None
+    codes = article_code_blocks(page)
+    atomic_at = [i for i, (kind, _) in enumerate(parts) if kind == "atomic"]
+    if len(codes) == 1 and atomic_at:
+        parts[atomic_at[-1]] = ("text", f"```\n{codes[0]}\n```")
+    else:
+        parts += [("text", f"```\n{c}\n```") for c in codes]
+    body = "\n\n".join(v for kind, v in parts if kind == "text")
+    if title and norm(title) not in norm(body):
+        body = f"# {title}\n\n{body}"
+    return body
+
+
+class Thread:
+    def __init__(self, start_id: str):
+        self.start_id = start_id
+        self.posts: list = []
+        self.ancestors: list = []
+        self.replies: list = []
+        self.quoted: list = []
+        self.excluded = 0
+        self.start_page_ok = True
+        self.uncompleted_longform = 0
+        self.notes: list = []
+        self.source = "syndication"
+
+
+class Walker:
+    def __init__(self, http: Http, start_id: str, mode: str):
+        self.http = http
+        self.mode = mode
+        self.t = Thread(start_id)
+        self.known: set = set()
+        self.pages: dict = {}
+
+    def synd(self, post_id: str, start: bool = False):
+        data, failure = syndication_fetch(self.http, post_id)
+        if failure and failure["kind"] == "http_429" and not start:
+            raise RateLimited("cdn.syndication.twimg.com")
+        return data, failure
+
+    def page(self, post_id: str, author: str) -> str:
+        key = f"{author}/{post_id}"
+        if key not in self.pages:
+            html = fetch_page(self.http, post_id, author)
+            if not html:
+                return ""
+            self.pages[key] = html
+        return self.pages[key]
+
+    def adopt(self, post: dict) -> bool:
+        t = self.t
+        self.known.add(post["id"])
+        if (
+            post["author"] == t.posts[0]["author"]
+            and post["parent"]
+            and any(p["id"] == post["parent"] for p in t.posts)
+        ):
+            t.posts.append(post)
+            return True
+        if (
+            post["author"] != t.posts[0]["author"]
+            and post["parent"]
+            and post["parent"] in self.known
+        ):
+            t.replies.append(post)
+        else:
+            t.excluded += 1
+        return False
+
+    def probe(self, ids: list) -> int:
+        added = 0
+        for post_id in ids:
+            data, failure = self.synd(post_id)
+            if failure:
+                self.t.excluded += 1
+                self.known.add(post_id)
+                continue
+            added += self.adopt(to_tweet(data))
+        return added
+
+    def walk_up(self, start_id: str) -> None:
+        t, cur = self.t, start_id
+        while cur and cur not in self.known and len(t.posts) < MAX_UP_WALK:
+            self.known.add(cur)
+            data, failure = self.synd(cur, start=cur == start_id)
+            if failure:
+                t.excluded += 1
+                if cur == start_id:
+                    raise Unavailable(failure)
+                break
+            t.posts.append(to_tweet(data))
+            cur = t.posts[-1]["parent"]
+
+    def walk_down(self) -> None:
+        t = self.t
+        author = t.posts[0]["author"]
+        for _ in range(MAX_HOPS):
+            newest = max(t.posts, key=lambda p: id_key(p["id"]))["id"]
+            cands = []
+            for attempt in range(PAGE_ATTEMPTS):
+                page = self.page(newest, author)
+                cands = candidates_in(page, self.known, newest)
+                if cands or page:
+                    break
+                self.http.sleep(1.5 * (attempt + 1))
+            if not cands or not self.probe(cands):
+                break
+
+    def complete_longform(self) -> None:
+        t = self.t
+        for p in t.posts:
+            if p["full_text"] or not (p["is_note"] or p["is_article"]):
+                continue
+            page = self.page(p["id"], p["author"])
+            if p["is_article"]:
+                full = article_full_text(page, p["article_title"], p["article_preview"])
+                if full:
+                    p["full_text"] = full
+                else:
+                    t.uncompleted_longform += 1
+                continue
+            full = note_full_text(page, p["text"])
+            if full and len(full) > len(p["text"]):
+                p["full_text"] = full
+                seen = {x["tco"] for x in p["links"]}
+                p["links"] += [x for x in links_from_page(page) if x["tco"] not in seen]
+            else:
+                t.uncompleted_longform += 1
+
+    def follow_quotes(self) -> None:
+        t = self.t
+        post_ids = {p["id"] for p in t.posts}
+        info: dict = {}
+        for p in t.posts + t.ancestors:
+            for q in p["quotes"]:
+                info.setdefault(q["id"], {"q": q, "quote_of": p["id"]})
+        order, i = list(info), 0
+        while i < len(order):
+            qid = order[i]
+            i += 1
+            if self.mode == "thread":
+                try:
+                    data, failure = self.synd(qid)
+                except RateLimited:
+                    t.notes.append(
+                        "syndication が 429 を返したため、引用の追跡を途中で止めた"
+                    )
+                    break
+            else:
+                data, failure = None, True
+            if failure or data is None:
+                continue
+            fresh = quote_of_payload(data)
+            if fresh:
+                info[qid]["q"] = fresh
+            nxt = quote_of_payload(data.get("quoted_tweet") or {})
+            if nxt and nxt["id"] not in info:
+                info[nxt["id"]] = {"q": nxt, "quote_of": qid}
+                order.append(nxt["id"])
+        for qid in order:
+            if qid not in post_ids and not any(c["id"] == qid for c in t.quoted):
+                t.quoted.append({**info[qid]["q"], "quote_of": info[qid]["quote_of"]})
+
+    def build(self) -> Thread:
+        t, start_id = self.t, self.t.start_id
+        if self.mode == "post":
+            self.known.add(start_id)
+            data, failure = self.synd(start_id, start=True)
+            if failure:
+                raise Unavailable(failure)
+            t.posts.append(to_tweet(data))
+        else:
+            try:
+                self.walk_up(start_id)
+            except RateLimited:
+                t.notes.append(
+                    "syndication が 429 を返したため、親投稿の遡りを途中で止めた"
+                )
+        if not t.posts:
+            raise Unavailable(classify_failure("transport"))
+        t.posts.sort(key=lambda p: id_key(p["id"]))
+        root_author = t.posts[0]["author"]
+        t.ancestors = [p for p in t.posts if p["author"] != root_author]
+        if t.ancestors:
+            t.posts = [p for p in t.posts if p["author"] == root_author]
+        start_post = next(
+            (p for p in t.posts + t.ancestors if p["id"] == start_id), None
+        )
+        try:
+            start_page = ""
+            if self.mode == "thread" and start_post:
+                start_page = self.page(start_id, start_post["author"])
+                t.start_page_ok = bool(start_page)
+            if self.mode == "thread" and t.posts:
+                self.walk_down()
+                if start_page:
+                    extra = candidates_in(start_page, self.known, "0")
+                    if extra:
+                        self.probe(extra)
+            self.complete_longform()
+        except RateLimited:
+            t.notes.append(
+                "syndication が 429 を返したため、スレッドの続き・返信・長文補完が欠けている可能性がある"
+            )
+        t.posts.sort(key=lambda p: id_key(p["id"]))
+        t.replies.sort(key=lambda p: id_key(p["id"]))
+        self.follow_quotes()
+        return t
+
+
+def thread_from_fx(http: Http, start_id: str) -> Thread:
+    tweet, failure = fx_status_fetch(http, start_id)
+    if failure or tweet is None:
+        raise Unavailable(failure or {"kind": "empty"})
+    t = Thread(start_id)
+    t.source = "fxtwitter"
+    t.posts.append(tweet)
+    t.start_page_ok = False
+    t.quoted = [{**q, "quote_of": tweet["id"]} for q in tweet["quotes"]]
+    t.notes.append(
+        "FxTwitter 個別投稿 API の結果のため、スレッドの上下・返信は復元していない"
+    )
+    return t
+
+
+def run_read(
+    http: Http, start_id: str, mode: str, media_dir: str | None, variant: str
+) -> dict:
+    routes = []
+    thread = None
+    failure: dict = {"kind": "transport"}
+    try:
+        thread = Walker(http, start_id, mode).build()
+        routes.append(route_entry("syndication", True, len(thread.posts)))
+    except Unavailable as e:
+        failure = e.failure
+        routes.append(route_entry("syndication", False, 0, failure["kind"]))
+    if thread is None and fallbackable(failure):
+        try:
+            thread = thread_from_fx(http, start_id)
+            routes.append(route_entry("fx-status", True, 1))
+        except Unavailable as e:
+            failure = e.failure
+            routes.append(route_entry("fx-status", False, 0, failure["kind"]))
+    if thread is None:
+        return {
+            "ok": False,
+            "route": routes,
+            "failure": failure,
+            "thread": None,
+            "media_notes": [],
+        }
+    media_notes: list = []
+    if media_dir:
+        media_notes = download_media(
+            http, thread.posts + thread.ancestors + thread.quoted, media_dir, variant
+        )
+    return {
+        "ok": True,
+        "route": routes,
+        "failure": None,
+        "thread": thread,
+        "media_notes": media_notes,
+    }
+
+
+def route_line(routes: list) -> str:
+    parts = []
+    for r in routes:
+        state = f"ok, {r['count']}件" if r["ok"] else f"失敗: {r.get('note', '?')}"
+        if r["ok"] and r.get("note"):
+            state += f", {r['note']}"
+        parts.append(f"{r['route']} ({state})")
+    return " → ".join(parts)
+
+
+def indent(text: str, prefix: str = "   ") -> str:
+    return "\n".join(
+        prefix + line if line else prefix.rstrip() for line in text.splitlines()
+    )
+
+
+def render_posts(title: str, result: dict) -> str:
+    posts = result["posts"]
+    head = [
+        f"# x-read {title}",
+        f"- 経路: {route_line(result['route'])}",
+        f"- 結果: {'成功' if result['ok'] else '失敗（全経路が失敗）'}",
+        f"- 件数: {len(posts)}",
+    ]
+    if posts:
+        head.append(f"- 最新: {posts[0].get('created_at') or '?'}")
+    lines = head + [""]
+    for i, p in enumerate(posts, 1):
+        likes = f" · ♥{p['likes']}" if p.get("likes") is not None else ""
+        kind = f" · {p['kind']}" if p.get("kind") not in (None, "original") else ""
+        lines += [
+            f"{i}. @{p['author']} · {p.get('created_at') or '?'}{likes}{kind}",
+            indent(p["text"]),
+            f"   {p['url']}",
+            "",
+        ]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def media_line(m: dict) -> str:
+    dims = f" {m['width']}x{m['height']}" if m.get("width") and m.get("height") else ""
+    alt = f" alt: {m['alt']}".replace("\n", " ") if m.get("alt") else ""
+    target = m.get("path") or m["url"]
+    return f"[media] photo{dims} -> {target}{alt}"
+
+
+def post_text(p: dict) -> str:
+    return expand_links(p.get("full_text") or p["text"], p["links"])
+
+
+def fav_suffix(p: dict) -> str:
+    return f" · ♥{p['favorite_count']}" if p.get("favorite_count") is not None else ""
+
+
+def render_thread(result: dict, target: str) -> str:
+    t: Thread | None = result["thread"]
+    head = [f"# x-read read {target}", f"- 経路: {route_line(result['route'])}"]
+    if t is None:
+        failure = result["failure"]
+        head += ["- 結果: 失敗", f"- 理由: {failure['kind']}{failure_suffix(failure)}"]
+        return "\n".join(head) + "\n"
+    saved = [
+        m["path"]
+        for p in t.posts + t.ancestors + t.quoted
+        for m in p.get("media", [])
+        if m.get("path")
+    ]
+    head += [
+        "- 結果: 成功",
+        f"- 件数: 投稿 {len(t.posts)} / 引用 {len(t.quoted)} / 他者の返信 {len(t.replies)}",
+    ]
+    if saved:
+        head.append(f"- 保存画像 ({len(saved)}):")
+        head += [f"  - {path}" for path in saved]
+    lines = head + [
+        "",
+        f"@{t.posts[0]['author']} / {len(t.posts)} posts / root={t.posts[0]['id']} / start={t.start_id}",
+    ]
+    for i, p in enumerate(t.posts, 1):
+        lines += [
+            "",
+            f"{i}. {p['id']} · {p.get('created_at') or '?'}{fav_suffix(p)}",
+            post_text(p),
+        ]
+        lines += [media_line(m) for m in p["media"]]
+    if t.quoted:
+        lines += ["", f"引用 ({len(t.quoted)}):"]
+        for q in t.quoted:
+            lines += [
+                f"- {q['id']} · @{q['author']} · quoted by {q['quote_of']}",
+                indent(expand_links(q["text"], q["links"])),
+            ]
+            lines += [f"  {media_line(m)}" for m in q["media"]]
+    if t.ancestors:
+        lines += ["", f"開始投稿までの他者の投稿 ({len(t.ancestors)}):"]
+        for p in t.ancestors:
+            lines += [
+                f"- {p['id']} · @{p['author']} · {p.get('created_at') or '?'} → {p['parent'] or '-'}",
+                indent(post_text(p)),
+            ]
+            lines += [f"  {media_line(m)}" for m in p["media"]]
+    if t.replies:
+        lines += ["", f"他者の返信 ({len(t.replies)}):"]
+        for p in t.replies:
+            lines += [
+                f"- {p['id']} · @{p['author']} · {p.get('created_at') or '?'} → {p['parent']}",
+                indent(post_text(p)),
+            ]
+    notes = list(t.notes) + list(result["media_notes"])
+    if not t.start_page_ok and t.source == "syndication":
+        notes.append(
+            "開始投稿のページを取得できなかったため、続き・返信・長文補完が欠けている可能性がある"
+        )
+    if t.uncompleted_longform:
+        notes.append(
+            f"長文 {t.uncompleted_longform} 件は全文を補完できず、途中で切れている可能性がある"
+        )
+    if t.replies:
+        notes.append("返信はログイン無しで見える範囲のみ。件数は下限であり総数ではない")
+    if notes:
+        lines += ["", "注記:"] + [f"- {n}" for n in notes]
+    return "\n".join(lines) + "\n"
+
+
+def thread_json(result: dict, target: str) -> dict:
+    t: Thread | None = result["thread"]
+    out: dict = {
+        "command": "read",
+        "target": target,
+        "ok": result["ok"],
+        "route": result["route"],
+    }
+    if t is None:
+        out["error"] = result["failure"]
+        return out
+
+    def shape(p: dict, **extra) -> dict:
+        d = {
+            "id": p["id"],
+            "author": p["author"],
+            "created_at": p.get("created_at"),
+            "text": post_text(p),
+            "is_note": p.get("is_note", False),
+            "is_article": p.get("is_article", False),
+            "article_title": p.get("article_title"),
+            "longform_completed": bool(p.get("full_text")),
+            "parent": p.get("parent"),
+            "url": f"https://x.com/{p['author']}/status/{p['id']}",
+            "media": p.get("media", []),
+            **extra,
+        }
+        if p.get("favorite_count") is not None:
+            d["favorite_count"] = p["favorite_count"]
+        return d
+
+    chain_ok = all(
+        i == 0 or any(q["id"] == p["parent"] for q in t.posts)
+        for i, p in enumerate(t.posts)
+    )
+    out.update(
+        {
+            "source": t.source,
+            "start_id": t.start_id,
+            "root_id": t.posts[0]["id"],
+            "author": t.posts[0]["author"],
+            "posts": [shape(p) for p in t.posts],
+            "ancestors": [shape(p) for p in t.ancestors],
+            "replies": [shape(p) for p in t.replies],
+            "quoted": [
+                shape({**q, "parent": None}, quote_of=q["quote_of"]) for q in t.quoted
+            ],
+            "saved_media": [
+                m["path"]
+                for p in t.posts + t.ancestors + t.quoted
+                for m in p.get("media", [])
+                if m.get("path")
+            ],
+            "notes": list(t.notes) + list(result["media_notes"]),
+            "diagnostics": {
+                "chain_ok": chain_ok,
+                "start_page_ok": t.start_page_ok,
+                "uncompleted_longform": t.uncompleted_longform,
+                "excluded": t.excluded,
+            },
+        }
+    )
+    return out
+
+
+def emit(text: str) -> None:
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def emit_json(obj: dict) -> None:
+    emit(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+
+
+def positive_limit(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("1 以上の整数を指定する")
+    return min(n, MAX_LIMIT)
+
+
+def positive_days(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError("1 以上の整数を指定する")
+    return n
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="x-read",
+        description="API コスト不要の X リサーチ CLI（search / account / read）。標準ライブラリのみ。",
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    def common(p, default_limit: int) -> None:
+        p.add_argument(
+            "--limit",
+            type=positive_limit,
+            default=default_limit,
+            help=f"最大件数（既定 {default_limit}、上限 {MAX_LIMIT}）",
+        )
+        p.add_argument(
+            "--days", type=positive_days, default=None, help="直近 N 日の投稿だけ残す"
+        )
+        p.add_argument(
+            "--json",
+            action="store_true",
+            help="構造化 JSON で出力する（既定は Markdown）",
+        )
+
+    s = sub.add_parser(
+        "search",
+        help="キーワード検索（Yahoo!リアルタイム検索 → FxTwitter 検索）",
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    s.add_argument("query")
+    common(s, 20)
+    a = sub.add_parser(
+        "account",
+        help="アカウントの最近の投稿（FxTwitter RSS → プロフィール API）",
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    a.add_argument("handle", help="@ なしのハンドル名（x.com/<handle> の URL も可）")
+    common(a, 20)
+    r = sub.add_parser(
+        "read",
+        help="1 件の投稿・スレッドを読む（syndication → FxTwitter）",
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    r.add_argument("target", help="投稿の URL または数字 ID")
+    r.add_argument(
+        "--mode",
+        choices=("thread", "post"),
+        default="thread",
+        help="thread: 上下のスレッドを復元（既定） / post: その 1 件だけ",
+    )
+    r.add_argument(
+        "--media",
+        metavar="DIR",
+        default=None,
+        help="添付画像（写真のみ・動画と GIF は除く）を DIR/<post_id>_<n>.<ext> に保存する",
+    )
+    r.add_argument(
+        "--media-variant",
+        choices=MEDIA_VARIANTS,
+        default="large",
+        help="画像サイズ（既定 large）",
+    )
+    r.add_argument(
+        "--json", action="store_true", help="構造化 JSON で出力する（既定は Markdown）"
+    )
+    return ap
+
+
+def main(argv=None, http: Http | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    http = http or Http()
+
+    if args.command == "search":
+        query = args.query.strip()
+        if not query:
+            print("error: query が空です", file=sys.stderr)
+            return 2
+        result = run_search(http, query, args.limit, args.days)
+        if args.json:
+            emit_json(
+                {
+                    "command": "search",
+                    "query": query,
+                    "count": len(result["posts"]),
+                    **result,
+                }
+            )
+        else:
+            emit(render_posts(f"search: {query}", result))
+        return 0 if result["ok"] else 4
+
+    if args.command == "account":
+        handle = parse_account_target(args.handle)
+        if not handle:
+            print(f"error: ハンドル名として不正です: {args.handle}", file=sys.stderr)
+            return 2
+        result = run_account(http, handle, args.limit, args.days)
+        if args.json:
+            emit_json(
+                {
+                    "command": "account",
+                    "handle": handle,
+                    "count": len(result["posts"]),
+                    **result,
+                }
+            )
+        else:
+            emit(render_posts(f"account: @{handle}", result))
+        return 0 if result["ok"] else 4
+
+    target = parse_target(args.target)
+    if target is None:
+        print(
+            f"error: X の投稿 URL でも ID でもありません: {args.target}",
+            file=sys.stderr,
+        )
+        return 2
+    result = run_read(http, target[1], args.mode, args.media, args.media_variant)
+    if args.json:
+        emit_json(thread_json(result, target[1]))
+    else:
+        emit(render_thread(result, target[1]))
+    if result["ok"]:
+        return 0
+    return 4 if result["failure"]["kind"] == "transport" else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

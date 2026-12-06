@@ -10,6 +10,7 @@
 - 方針・設計・完了条件は Issue に集約し、解決する PR には `Closes #N` を付けて放置 Issue を残さない。
 - 公開・非公開を問わず、コミット・PR 本文・Issue・コードには固有のボット名を書かず、役割名や事実ベース（「自動 PR レビュー指摘を反映」等）で記す。
 - `AGENTS.md` へ新しいルールを足すときは古い記述・重複を棚卸しし、「1増1減」で肥大化を防ぐ。
+- X（Twitter）の個別調査は `x-read`（`search <語>`・`account <handle>`・`read <url|id> --media <dir>`）を使う。X 公式 API・Grok・Nitter・ログインは使わず、一括収集・ポーリングはしない。
 
 ## 出力ルール（ADHD 配慮・常時適用）
 
@@ -32,5 +33,4 @@
   - 設計・アーキテクチャ上の判断を含む作業
   - 原因未特定のバグ調査やパフォーマンス課題
 - 意図が明確な場合は `pstack:tdd` / `pstack:architect` / `pstack:how` / `pstack:why` / `pstack:arena` / `pstack:interrogate` へ直接入る。
-- 1ファイル内の閉じた修正（明確なテストあり）・単純な質問・1行編集などの小さな作業は直接進めて実物で検証する。
 - ユーザー指示（`CLAUDE.md`・`AGENTS.md`・直接の依頼）が最優先。
