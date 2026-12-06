@@ -13,7 +13,7 @@
 | `mise/config.toml` | 言語のバージョン（node・Python・Go・Rust）と Rust の必須コンポーネント | `~/.config/mise/config.toml` |
 | `agents/AGENTS.md` | エージェント共通の指示（進め方・ADHD 配慮出力ルール・pstack ルーティング）。単一正本を Claude Code・Codex・pi へリンクする（Claude Code のグローバル指示は仕様上 `CLAUDE.md` 名が必要） | `~/.claude/CLAUDE.md`・`~/.codex/AGENTS.md`・`~/.pi/agent/AGENTS.md` |
 | `claude/rules/upstream-issues.md` | Claude Code に渡す決まり：外のリポジトリへの Issue・PR の出し方 | `~/.claude/rules/` に置く |
-| `skills.md` | 入れている外のスキルと配布元（中身はコピーしない） | — |
+| `skills.md` | 外部スキルの配置・更新方針と導入済みグローバルスキル一覧（中身はコピーしない） | — |
 | `tools.md` | ツールの入れ方の一覧（mise・uv・cargo・go・npm・手置き） | — |
 
 ## 入れ方
