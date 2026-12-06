@@ -28,6 +28,8 @@ link agents/AGENTS.md "$HOME/.pi/agent/AGENTS.md"
 link bin/project-bin "$HOME/.local/bin/cf"
 link bin/project-bin "$HOME/.local/bin/wrangler"
 link bin/codex-update-shim "$HOME/.local/libexec/orca-codex-update-shim"
+# 艦隊共通の X リサーチ CLI（search / account / read）。標準ライブラリのみの単体スクリプト。
+link bin/x-read "$HOME/.local/bin/x-read"
 
 # ホームの下の決まったフォルダ（Desktop・Documents など）を英語の名前にする。OS を日本語で入れると
 # 「デスクトップ」などになり、パスに日本語が混ざる。今の設定に英数字以外の名前があるときだけ動かす
