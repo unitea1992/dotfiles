@@ -26,11 +26,11 @@
 
 ## pstack ルーティング
 
-`pstack` の `SessionStart` フックは自動更新時の再承認エラー回避のため無効化し、同等のルーティング指示をここに常駐させる。モデル設定は各ハーネスの `pstack-models.md`（`CODEX_HOME/pstack-models.md`・`~/.claude/pstack-models.md` 等）を参照する。
+`pstack` の `SessionStart` フックは自動更新時の再承認エラー回避のため無効化し、同等のルーティング指示をここに常駐させる。モデル設定は親ボットまたは起動時の指定をそのまま継承する（`inherit-parent`）。
 
 - 次のいずれかに該当する場合は `pstack:poteto-mode` スキルを呼び、手順に従って適切な pstack スキルへルーティングする。
-  - 複数ファイルにまたがる変更、または他ファイルから呼ばれるシグネチャ変更
   - 設計・アーキテクチャ上の判断を含む作業
-  - 原因未特定のバグ調査やパフォーマンス課題
-- 意図が明確な場合は `pstack:tdd` / `pstack:architect` / `pstack:how` / `pstack:why` / `pstack:arena` / `pstack:interrogate` へ直接入る。
+  - 原因未特定のバグ調査やパフォーマンス課題（RCA）
+  - 通常実装（`Standard`）で 1 回詰まった案件
+- 方針確定済みの複数ファイル改修など、意図が明確な場合は `pstack:tdd` / `pstack:architect` / `pstack:how` / `pstack:why` / `pstack:arena` / `pstack:interrogate` へ直接入る。
 - ユーザー指示（`CLAUDE.md`・`AGENTS.md`・直接の依頼）が最優先。
