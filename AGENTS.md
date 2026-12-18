@@ -33,7 +33,7 @@
 
 ## 検証チェックリスト
 
-- `python3 -m unittest discover -s tests`（`bin/x-read` テスト）
+- `python3 -m unittest discover -s tests`（`bin/x-read`・`bin/ig-read` テスト）
 - `rumdl check --disable MD013`（変更した Markdown）
 - `bash -n install`・`./install --dry-run`（`install` やリンク先に関わる変更時）
 - `betterleaks fs .` および pre-commit フックによるシークレット検査

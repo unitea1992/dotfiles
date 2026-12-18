@@ -1,0 +1,797 @@
+#!/usr/bin/env python3
+"""ig-read: ログイン不要の Instagram 公開投稿リーダー CLI（Python 3 標準ライブラリのみ）。
+
+個人利用のオンデマンド個別参照用。公開投稿 1 件のキャプションと画像を
+embed ページ（およびフォールバック時の og:image）から取得する。
+ログイン・Cookie・検索・一括収集・定期ポーリング・画像再配布は対象外。
+
+embed ページの解析・og:image フォールバック・429/403 即時停止の設計は、
+nyanshiba/muse-tan の custom.instagram_media/bin/instagram_media.py（MIT）を
+移植元とする。コレクション一括処理と Pillow 依存は持ち込まず、標準ライブラリのみで
+単一投稿の取得と安全境界（許可ホスト固定・公開 IP 検証・サイズ上限）を実装する。
+
+移植元ライセンス（nyanshiba/muse-tan, MIT。原文のまま）:
+
+MIT License
+
+Copyright (c) 2026 nyanshiba
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+終了コード: 0 成功 / 2 引数不正 / 3 投稿が読めない / 4 通信失敗・安全境界ブロック / 5 429・403 で即時停止
+"""
+
+from __future__ import annotations
+
+import argparse
+import html as htmlmod
+import http.client
+import ipaddress
+import json
+import os
+import re
+import socket
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable
+from typing import NamedTuple
+
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/126.0.0.0 Safari/537.36"
+)
+PAGE_HOSTS = frozenset({"www.instagram.com", "instagram.com"})
+MEDIA_HOST_SUFFIXES = (".cdninstagram.com", ".fbcdn.net")
+HOST_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+TEXT_MAX_BYTES = 5 * 1024 * 1024
+IMAGE_MAX_BYTES = 15 * 1024 * 1024
+ERROR_MAX_BYTES = 256 * 1024
+TEXT_TIMEOUT = 20
+IMAGE_TIMEOUT = 60
+MAX_REDIRECTS = 5
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+MEDIA_MAX_FILES = 20
+
+SHORTCODE_RE = re.compile(r"^[A-Za-z0-9_-]{5,40}$")
+POST_URL_RE = re.compile(
+    r"^https?://(?:www\.|m\.)?instagram\.com"
+    r"/(?:[A-Za-z0-9._]{1,30}/)?(?:p|reel|reels)/([A-Za-z0-9_-]{5,40})(?:/.*|[?#].*)?$",
+    re.IGNORECASE,
+)
+
+# Embed pages nest JSON inside JS string literals, so quotes and slashes may be escaped.
+DISPLAY_URL_ESCAPED_RE = re.compile(r'\\"display_url\\":\\"(https:[^"]+?)\\"')
+DISPLAY_URL_RAW_RE = re.compile(r'"display_url":"(https:[^"]+?)"')
+FIELD_ID_RE = re.compile(r'\\?"id\\?":\\?"(\d+)\\?"')
+FIELD_SC_RE = re.compile(r'\\?"shortcode\\?":\\?"([A-Za-z0-9_-]+)\\?"')
+FIELD_VIDEO_RE = re.compile(r'\\?"is_video\\?":(true|false)')
+
+IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
+CLASS_EMBED_IMG_RE = re.compile(
+    r'\bclass\s*=\s*["\'][^"\']*\bEmbeddedMediaImage\b[^"\']*["\']', re.IGNORECASE
+)
+SRC_ATTR_RE = re.compile(r'\bsrc\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+
+USERNAME_SPAN_RE = re.compile(
+    r'<span\b[^>]*\bclass\s*=\s*["\'][^"\']*\bUsernameText\b[^"\']*["\'][^>]*>([^<]+)</span>',
+    re.IGNORECASE,
+)
+USERNAME_LINK_RE = re.compile(
+    r'<a\b[^>]*\bclass\s*=\s*["\'][^"\']*\bUsername\b[^"\']*["\'][^>]*>([^<]+)</a>',
+    re.IGNORECASE,
+)
+USERNAME_JSON_RE = re.compile(r'\\?"username\\?":\\?"([A-Za-z0-9._]{1,30})\\?"')
+USERNAME_VALID_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+
+CAPTION_JSON_ESCAPED_RE = re.compile(
+    r'\\"edge_media_to_caption\\"\s*:\s*\{\s*\\"edges\\"\s*:\s*\[\s*\{\s*\\"node\\"\s*:\s*\{\s*\\"text\\"\s*:\s*\\"((?:[^"\\]|\\\\\\"|\\[^"])*)\\"'
+)
+CAPTION_JSON_RAW_RE = re.compile(
+    r'"edge_media_to_caption"\s*:\s*\{\s*"edges"\s*:\s*\[\s*\{\s*"node"\s*:\s*\{\s*"text"\s*:\s*"((?:[^"\\]|\\.)*)"'
+)
+CAPTION_DIV_RE = re.compile(
+    r'<div\b[^>]*\bclass\s*=\s*["\'][^"\']*\bCaption\b[^"\']*["\'][^>]*>(.*?)</div>\s*(?:<div\b[^>]*\bclass\s*=\s*["\'][^"\']*\bFooter\b|</div>)',
+    re.IGNORECASE | re.DOTALL,
+)
+CAPTION_COMMENTS_RE = re.compile(
+    r'<div\b[^>]*\bclass\s*=\s*["\'][^"\']*\bCaptionComments\b[^"\']*["\'][^>]*>.*$',
+    re.IGNORECASE | re.DOTALL,
+)
+CAPTION_USER_LINK_RE = re.compile(
+    r'<a\b[^>]*\bclass\s*=\s*["\'][^"\']*\bCaptionUsername\b[^"\']*["\'][^>]*>.*?</a>',
+    re.IGNORECASE | re.DOTALL,
+)
+BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+TAG_RE = re.compile(r"<[^>]+>")
+
+META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+META_PROP_RE = re.compile(r'\b(?:property|name)\s*=\s*["\']([^"\']+)["\']', re.IGNORECASE)
+META_CONTENT_RE = re.compile(r'\bcontent\s*=\s*["\']([^"\']*)["\']', re.IGNORECASE)
+
+HELP_EPILOG = """\
+対象外（やらないこと）:
+  Instagram へのログイン・Cookie 利用・書き込み・検索・一括収集・定期ポーリングは行わない。
+  公開されている単一投稿の個人参照のみを対象とし、取得した画像の再配布・公開・転載はしない。
+  非公開・削除済み・ログイン必須の投稿は読めない。
+経路:
+  1. 匿名 GET https://www.instagram.com/p/{shortcode}/embed/captioned/（Cookie なし）
+  2. embed にメディアが無い場合のみ https://www.instagram.com/p/{shortcode}/ の og:image を暫定取得（中央正方形クロップ・og-fallback）
+安全境界:
+  許可ホスト固定（www.instagram.com / instagram.com、画像は *.cdninstagram.com / *.fbcdn.net）・
+  接続前およびリダイレクト各ホップでの公開 IP 検証・サイズ上限・タイムアウト・
+  HTTP 429 / 403 時はリトライや回避をせず終了コード 5 で即時停止。
+"""
+
+
+class SafeFetchError(Exception):
+    pass
+
+
+class Blocked(SafeFetchError):
+    pass
+
+
+class TransportError(SafeFetchError):
+    pass
+
+
+class TooLarge(TransportError):
+    pass
+
+
+class RateLimited(SafeFetchError):
+    def __init__(self, status: int, host: str):
+        super().__init__(f"HTTP {status} from {host}")
+        self.status = status
+        self.host = host
+
+
+class Response(NamedTuple):
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+
+def is_public_ip(ip_str: str) -> bool:
+    if "%" in ip_str:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            return is_public_ip(str(addr.ipv4_mapped))
+        if addr.sixtofour is not None and not is_public_ip(str(addr.sixtofour)):
+            return False
+        if addr.teredo is not None and not all(
+            is_public_ip(str(p)) for p in addr.teredo
+        ):
+            return False
+    return (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    )
+
+
+def is_allowed_media_host(host: str) -> bool:
+    for suffix in MEDIA_HOST_SUFFIXES:
+        if host.endswith(suffix) and len(host) > len(suffix):
+            prefix = host[: -len(suffix)]
+            labels = prefix.split(".")
+            if all(HOST_LABEL_RE.match(label) for label in labels):
+                return True
+    return False
+
+
+def validate_url(
+    url: str, kind: str = "page", resolver: Callable | None = None
+) -> str:
+    if not isinstance(url, str) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in url):
+        raise Blocked(f"invalid URL: {url!r}")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() != "https":
+        raise Blocked(f"disallowed scheme: {parsed.scheme or '<empty>'}")
+    if parsed.username is not None or parsed.password is not None:
+        raise Blocked("userinfo in URL is not allowed")
+    host = (parsed.hostname or "").lower()
+    if kind == "page":
+        allowed = host in PAGE_HOSTS
+    elif kind == "media":
+        allowed = is_allowed_media_host(host)
+    else:
+        raise Blocked(f"unknown validation kind: {kind}")
+    if not allowed:
+        raise Blocked(f"host not allowed ({kind}): {host or '<empty>'}")
+    try:
+        port = parsed.port
+    except ValueError as e:
+        raise Blocked(f"invalid port in URL: {url!r}") from e
+    if port not in (None, 443):
+        raise Blocked(f"port not allowed: {port}")
+    try:
+        infos = (resolver or socket.getaddrinfo)(host, 443, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as e:
+        raise TransportError(f"dns failure for {host}: {e}") from e
+    if not infos:
+        raise TransportError(f"no addresses for {host}")
+    for info in infos:
+        addr = str(info[4][0])
+        if not is_public_ip(addr):
+            raise Blocked(f"non-public address {addr} for {host}")
+    return host
+
+
+def read_limited(stream, max_bytes: int) -> bytes:
+    chunks, total = [], 0
+    while True:
+        chunk = stream.read(min(64 * 1024, max_bytes - total + 1))
+        if not chunk:
+            return b"".join(chunks)
+        total += len(chunk)
+        if total > max_bytes:
+            raise TooLarge(f"response body exceeded {max_bytes} bytes")
+        chunks.append(chunk)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+class Http:
+    def __init__(self, opener=None, resolver: Callable | None = None):
+        self.opener = opener or urllib.request.build_opener(
+            urllib.request.ProxyHandler(), _NoRedirect()
+        )
+        self.resolver = resolver
+
+    def get(
+        self,
+        url: str,
+        *,
+        kind: str = "page",
+        headers: dict[str, str] | None = None,
+        max_bytes: int = TEXT_MAX_BYTES,
+        timeout: float = TEXT_TIMEOUT,
+    ) -> Response:
+        req_headers = {
+            "User-Agent": USER_AGENT,
+            "Accept-Language": "en-US,en;q=0.9",
+            **(headers or {}),
+        }
+        for _ in range(MAX_REDIRECTS + 1):
+            host = validate_url(url, kind=kind, resolver=self.resolver)
+            try:
+                resp = self.opener.open(
+                    urllib.request.Request(url, headers=req_headers), timeout=timeout
+                )
+                with resp:
+                    status = getattr(resp, "status", None) or resp.getcode()
+                    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+                    if status in (403, 429):
+                        raise RateLimited(status, host)
+                    declared = resp_headers.get("content-length", "")
+                    if declared.isdigit() and int(declared) > max_bytes:
+                        raise TooLarge(f"Content-Length {declared} exceeds {max_bytes}")
+                    body = read_limited(resp, max_bytes)
+            except urllib.error.HTTPError as e:
+                status = e.code
+                resp_headers = {k.lower(): v for k, v in e.headers.items()}
+                try:
+                    body = e.read(ERROR_MAX_BYTES)
+                except OSError:
+                    body = b""
+                finally:
+                    e.close()
+                if status in (403, 429):
+                    raise RateLimited(status, host) from e
+            except SafeFetchError:
+                raise
+            except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+                raise TransportError(str(e)) from e
+            location = resp_headers.get("location", "").strip()
+            if status in REDIRECT_STATUSES and location:
+                url = urllib.parse.urljoin(url, location)
+                continue
+            return Response(status, resp_headers, body)
+        raise TransportError(f"exceeded {MAX_REDIRECTS} redirects")
+
+
+def parse_target(text: str) -> str | None:
+    s = text.strip()
+    if not s:
+        return None
+    m = POST_URL_RE.match(s)
+    if m:
+        return m.group(1)
+    if SHORTCODE_RE.fullmatch(s):
+        return s
+    return None
+
+
+def decode_js_url(s: str) -> str:
+    s = s.replace("\\\\/", "/").replace("\\/", "/")
+    s = s.replace("\\\\u0026", "&").replace("\\u0026", "&").replace("&amp;", "&")
+    return s
+
+
+def decode_json_string(raw: str, *, double_escaped: bool) -> str:
+    try:
+        text = json.loads(f'"{raw}"')
+    except ValueError:
+        return htmlmod.unescape(raw.replace("\\n", "\n"))
+    if double_escaped:
+        try:
+            return json.loads(f'"{text}"')
+        except ValueError:
+            return text
+    return text
+
+
+def parse_children(page: str) -> list[dict]:
+    idx = page.find("edge_sidecar_to_children")
+    if idx >= 0:
+        seg = page[idx:]
+        matches = list(DISPLAY_URL_ESCAPED_RE.finditer(seg))
+        if not matches:
+            matches = list(DISPLAY_URL_RAW_RE.finditer(seg))
+        children = []
+        seen: set[str] = set()
+        prev_end = 0
+        for m in matches:
+            url = decode_js_url(m.group(1))
+            if url in seen:
+                continue
+            seen.add(url)
+            chunk = seg[prev_end : m.start()]
+            prev_end = m.end()
+            ids = FIELD_ID_RE.findall(chunk)
+            scs = FIELD_SC_RE.findall(chunk)
+            vids = FIELD_VIDEO_RE.findall(chunk)
+            children.append(
+                {
+                    "index": len(children) + 1,
+                    "media_id": ids[-1] if ids else None,
+                    "child_shortcode": scs[-1] if scs else None,
+                    "is_video": (vids[-1] == "true") if vids else None,
+                    "url": url,
+                    "og_fallback": False,
+                }
+            )
+        if children:
+            return children
+
+    for tag in IMG_TAG_RE.findall(page):
+        if CLASS_EMBED_IMG_RE.search(tag):
+            src = SRC_ATTR_RE.search(tag)
+            if src:
+                return [
+                    {
+                        "index": 1,
+                        "media_id": None,
+                        "child_shortcode": None,
+                        "is_video": None,
+                        "url": htmlmod.unescape(src.group(1)),
+                        "og_fallback": False,
+                    }
+                ]
+    return []
+
+
+def parse_author(page: str) -> str | None:
+    for pattern in (USERNAME_SPAN_RE, USERNAME_LINK_RE, USERNAME_JSON_RE):
+        m = pattern.search(page)
+        if m:
+            candidate = htmlmod.unescape(m.group(1)).strip().lstrip("@")
+            if USERNAME_VALID_RE.fullmatch(candidate):
+                return candidate
+    return None
+
+
+def parse_caption(page: str) -> str:
+    m = CAPTION_JSON_ESCAPED_RE.search(page)
+    if m:
+        return decode_json_string(m.group(1), double_escaped=True).strip()
+    m = CAPTION_JSON_RAW_RE.search(page)
+    if m:
+        return decode_json_string(m.group(1), double_escaped=False).strip()
+    m = CAPTION_DIV_RE.search(page)
+    if m:
+        body = CAPTION_COMMENTS_RE.sub("", m.group(1))
+        body = CAPTION_USER_LINK_RE.sub("", body)
+        body = BR_RE.sub("\n", body)
+        body = TAG_RE.sub("", body)
+        return htmlmod.unescape(body).strip()
+    return ""
+
+
+def parse_meta_tags(page: str) -> dict[str, str]:
+    tags: dict[str, str] = {}
+    for tag in META_TAG_RE.findall(page):
+        prop = META_PROP_RE.search(tag)
+        content = META_CONTENT_RE.search(tag)
+        if prop and content:
+            key = prop.group(1).lower()
+            if key not in tags:
+                tags[key] = htmlmod.unescape(content.group(1))
+    return tags
+
+
+def sniff_image_ext(body: bytes) -> str | None:
+    if body.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if body.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if body[:4] == b"RIFF" and body[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def valid_image_content_type(content_type: str | None) -> bool:
+    if not content_type:
+        return True
+    mime = content_type.split(";", 1)[0].strip().lower()
+    return mime.startswith("image/")
+
+
+def write_image(root: str, name: str, body: bytes) -> str:
+    path = os.path.join(root, name)
+    if os.path.dirname(os.path.realpath(path)) != root:
+        raise Blocked(f"path escapes media dir: {name}")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(body)
+    return path
+
+
+def download_media(
+    http: Http, shortcode: str, items: list[dict], out_dir: str
+) -> tuple[list[str], list[str]]:
+    os.makedirs(out_dir, exist_ok=True)
+    root = os.path.realpath(out_dir)
+    saved: list[str] = []
+    notes: list[str] = []
+    failed = 0
+    capped = False
+
+    for item in items:
+        if len(saved) >= MEDIA_MAX_FILES:
+            capped = True
+            break
+        try:
+            resp = http.get(
+                item["url"],
+                kind="media",
+                headers={"Accept": "image/*,*/*"},
+                max_bytes=IMAGE_MAX_BYTES,
+                timeout=IMAGE_TIMEOUT,
+            )
+        except RateLimited:
+            raise
+        except SafeFetchError:
+            failed += 1
+            continue
+        if resp.status != 200:
+            failed += 1
+            continue
+        if not valid_image_content_type(resp.headers.get("content-type")):
+            failed += 1
+            continue
+        ext = sniff_image_ext(resp.body)
+        if not ext:
+            failed += 1
+            continue
+        try:
+            path = write_image(root, f"{shortcode}_{item['index']}.{ext}", resp.body)
+        except (SafeFetchError, OSError):
+            failed += 1
+            continue
+        item["path"] = path
+        item["ext"] = ext
+        item["bytes"] = len(resp.body)
+        saved.append(path)
+
+    if capped:
+        notes.append(f"画像は {MEDIA_MAX_FILES} 枚で打ち切った")
+    if failed:
+        notes.append(f"{failed} 枚の画像は保存できなかった")
+    return saved, notes
+
+
+def route_entry(
+    route: str, ok: bool, count: int = 0, note: str | None = None
+) -> dict:
+    entry = {"route": route, "ok": ok, "count": count}
+    if note:
+        entry["note"] = note
+    return entry
+
+
+def run_read(
+    http: Http,
+    shortcode: str,
+    *,
+    media_dir: str | None = None,
+    all_children: bool = False,
+) -> dict:
+    post_url = f"https://www.instagram.com/p/{shortcode}/"
+    embed_url = f"https://www.instagram.com/p/{shortcode}/embed/captioned/"
+    route: list[dict] = []
+    notes: list[str] = []
+    author: str | None = None
+    caption = ""
+    children: list[dict] = []
+    provisional = False
+
+    def fail(kind: str, message: str, status: int | None = None) -> dict:
+        return {
+            "command": "read",
+            "ok": False,
+            "shortcode": shortcode,
+            "url": post_url,
+            "author": author,
+            "caption": caption,
+            "provisional": provisional,
+            "route": route,
+            "media_total": len(children),
+            "media": children,
+            "saved_media": [],
+            "notes": notes,
+            "failure": {"kind": kind, "status": status, "message": message},
+        }
+
+    try:
+        embed_resp = http.get(
+            embed_url,
+            kind="page",
+            headers={"Accept": "text/html,application/xhtml+xml"},
+            max_bytes=TEXT_MAX_BYTES,
+            timeout=TEXT_TIMEOUT,
+        )
+    except RateLimited as e:
+        route.append(route_entry("embed", False, note=f"http_{e.status}"))
+        return fail("rate_limited", str(e), status=e.status)
+    except SafeFetchError as e:
+        route.append(route_entry("embed", False, note=type(e).__name__.lower()))
+        return fail("transport", str(e))
+
+    if embed_resp.status == 200:
+        embed_html = embed_resp.body.decode("utf-8", "replace")
+        author = parse_author(embed_html)
+        caption = parse_caption(embed_html)
+        children = parse_children(embed_html)
+        if children:
+            route.append(route_entry("embed", True, count=len(children)))
+        else:
+            route.append(route_entry("embed", False, note="no_media"))
+    else:
+        route.append(route_entry("embed", False, note=f"http_{embed_resp.status}"))
+
+    if not children:
+        try:
+            page_resp = http.get(
+                post_url,
+                kind="page",
+                headers={"Accept": "text/html,application/xhtml+xml"},
+                max_bytes=TEXT_MAX_BYTES,
+                timeout=TEXT_TIMEOUT,
+            )
+        except RateLimited as e:
+            route.append(route_entry("og_fallback", False, note=f"http_{e.status}"))
+            return fail("rate_limited", str(e), status=e.status)
+        except SafeFetchError as e:
+            route.append(route_entry("og_fallback", False, note=type(e).__name__.lower()))
+            return fail("transport", str(e))
+
+        if page_resp.status == 200:
+            page_html = page_resp.body.decode("utf-8", "replace")
+            meta = parse_meta_tags(page_html)
+            og_image = meta.get("og:image", "").strip()
+            if not caption and meta.get("og:description"):
+                caption = meta["og:description"].strip()
+            if og_image:
+                provisional = True
+                children = [
+                    {
+                        "index": 1,
+                        "media_id": None,
+                        "child_shortcode": None,
+                        "is_video": None,
+                        "url": og_image,
+                        "og_fallback": True,
+                    }
+                ]
+                route.append(
+                    route_entry(
+                        "og_fallback",
+                        True,
+                        count=1,
+                        note="og-fallback: centre-cropped representative only (provisional)",
+                    )
+                )
+                notes.append(
+                    "og-fallback: embed にメディアが無いため og:image（中央クロップ代表画像・暫定）を使用"
+                )
+            else:
+                route.append(route_entry("og_fallback", False, note="no_og_image"))
+        else:
+            route.append(
+                route_entry("og_fallback", False, note=f"http_{page_resp.status}")
+            )
+
+    if not children and not caption:
+        return fail("unreadable", "embed ページにも投稿ページにも画像・キャプションが見つからない")
+
+    selected = children if all_children else children[:1]
+    saved_media: list[str] = []
+    if media_dir and selected:
+        try:
+            saved_media, media_notes = download_media(http, shortcode, selected, media_dir)
+        except RateLimited as e:
+            notes.append(f"画像取得中に HTTP {e.status} を受けたため即時停止した")
+            return fail("rate_limited", str(e), status=e.status)
+        notes.extend(media_notes)
+
+    return {
+        "command": "read",
+        "ok": True,
+        "shortcode": shortcode,
+        "url": post_url,
+        "author": author,
+        "caption": caption,
+        "provisional": provisional,
+        "route": route,
+        "media_total": len(children),
+        "media": selected,
+        "saved_media": saved_media,
+        "notes": notes,
+        "failure": None,
+    }
+
+
+def route_line(route: list[dict]) -> str:
+    parts = []
+    for r in route:
+        status = f"ok({r['count']})" if r["ok"] else "fail"
+        note = f" [{r['note']}]" if r.get("note") else ""
+        parts.append(f"{r['route']}:{status}{note}")
+    return " -> ".join(parts) if parts else "none"
+
+
+def render_markdown(result: dict) -> str:
+    lines = [
+        f"# ig-read read {result['shortcode']}",
+        f"- URL: {result['url']}",
+        f"- 経路: {route_line(result['route'])}",
+    ]
+    if result.get("author"):
+        lines.append(f"- 投稿者: @{result['author']}")
+    if result.get("provisional"):
+        lines.append("- 種別: og-fallback（暫定・中央クロップ代表画像のみ）")
+    elif result.get("media_total", 0) > 1:
+        lines.append(
+            f"- 種別: carousel（全 {result['media_total']} 枚・表示 {len(result['media'])} 枚）"
+        )
+    elif result.get("media_total", 0) == 1:
+        lines.append("- 種別: single")
+    for note in result.get("notes") or []:
+        lines.append(f"- 注意: {note}")
+    if result.get("failure"):
+        f = result["failure"]
+        lines.append(f"- 失敗: {f['kind']} ({f['message']})")
+        return "\n".join(lines) + "\n"
+    if result.get("caption"):
+        lines.extend(["", "## キャプション", "", result["caption"]])
+    if result.get("media"):
+        lines.extend(["", "## メディア", ""])
+        for m in result["media"]:
+            kind = "video_poster" if m.get("is_video") else "image"
+            tag = " og-fallback" if m.get("og_fallback") else ""
+            target = m.get("path") or m["url"]
+            lines.append(f"- [media #{m['index']}] {kind}{tag} -> {target}")
+    return "\n".join(lines) + "\n"
+
+
+def emit(text: str) -> None:
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
+def emit_json(obj: dict) -> None:
+    emit(json.dumps(obj, ensure_ascii=False, indent=2) + "\n")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="ig-read",
+        description="ログイン不要の Instagram 公開投稿リーダー CLI（標準ライブラリのみ）。",
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    sub = ap.add_subparsers(dest="command", required=True)
+    r = sub.add_parser(
+        "read",
+        help="公開投稿 1 件のキャプションと画像を読む（embed → og:image フォールバック）",
+        epilog=HELP_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    r.add_argument("target", help="Instagram 投稿 URL または shortcode")
+    r.add_argument(
+        "--media",
+        metavar="DIR",
+        default=None,
+        help="画像を DIR/<shortcode>_<n>.<ext> に保存する（既定は代表 1 枚目のみ）",
+    )
+    r.add_argument(
+        "--all-children",
+        action="store_true",
+        help="カルーセルの全子要素を対象にする（既定は代表 1 枚目のみ）",
+    )
+    r.add_argument(
+        "--json",
+        action="store_true",
+        help="構造化 JSON で出力する（既定は Markdown）",
+    )
+    return ap
+
+
+def main(argv=None, http: Http | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    http = http or Http()
+
+    shortcode = parse_target(args.target)
+    if not shortcode:
+        print(
+            f"error: Instagram の投稿 URL でも shortcode でもありません: {args.target}",
+            file=sys.stderr,
+        )
+        return 2
+
+    result = run_read(
+        http,
+        shortcode,
+        media_dir=args.media,
+        all_children=args.all_children,
+    )
+    if args.json:
+        emit_json(result)
+    else:
+        emit(render_markdown(result))
+
+    if result["ok"]:
+        return 0
+    kind = (result.get("failure") or {}).get("kind")
+    if kind == "rate_limited":
+        return 5
+    if kind == "transport":
+        return 4
+    return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

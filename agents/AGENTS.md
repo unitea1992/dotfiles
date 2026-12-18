@@ -10,7 +10,14 @@
 - 方針・設計・完了条件は Issue に集約し、解決する PR には `Closes #N` を付けて放置 Issue を残さない。
 - 公開・非公開を問わず、コミット・PR 本文・Issue・コードには固有のボット名を書かず、役割名や事実ベース（「自動 PR レビュー指摘を反映」等）で記す。
 - `AGENTS.md` へ新しいルールを足すときは古い記述・重複を棚卸しし、「1増1減」で肥大化を防ぐ。
-- X（Twitter）の個別調査は `x-read`（`search <語>`・`account <handle>`・`read <url|id> --media <dir>`）を使う。X 公式 API・Grok・Nitter・ログインは使わず、一括収集・ポーリングはしない。
+
+## 検索・取得スタック
+
+- 一般 Web 検索・ページ抽出: Exa MCP（`web_search_exa` / `web_fetch_exa` / `web_search_advanced_exa`）。
+- 軽量な単一 URL 確認・HTML 構造化抽出: `ax` CLI。
+- Reddit・未キャッシュの Head-Fi 新着口コミ: 組み込み `search_web`（`site:reddit.com` / `site:head-fi.org`）。
+- JS 必須 SPA・AliExpress: `agent-browser`。
+- SNS 個別調査: X は `x-read`（`search`・`account`・`read --media`）、Instagram 公開投稿は `ig-read`（`read <url|shortcode> --media <dir>`）。公式 API・Grok・Nitter・ログイン・書き込み・一括収集・ポーリング・取得画像の再掲はしない。
 
 ## 出力ルール（ADHD 配慮・常時適用）
 

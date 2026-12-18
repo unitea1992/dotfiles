@@ -32,7 +32,6 @@ npx skills add <owner/repo> --skill <name> -g -a claude-code antigravity codex g
 
 | スキル | 配布元 | メモ |
 | --- | --- | --- |
-| `imozuru` | [MaryCache/imozuru](https://github.com/MaryCache/imozuru) | 調査の原文を集める |
 | `yomiyasu` | [nanaism/yomiyasu](https://github.com/nanaism/yomiyasu) | 日本語の推敲 |
 | `stack-diagram` | [caru-ini/stack-diagram](https://github.com/caru-ini/stack-diagram) | 構成図 |
 | `security-audit` | [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) | セキュリティの見直し |
@@ -62,7 +61,6 @@ add_global_skill() {
   npx --yes skills add "$repo" --skill "$@" -g -a claude-code antigravity codex gemini-cli opencode pi -y
 }
 
-add_global_skill MaryCache/imozuru imozuru
 add_global_skill nanaism/yomiyasu yomiyasu
 add_global_skill caru-ini/stack-diagram stack-diagram
 add_global_skill cloudflare/security-audit-skill security-audit
