@@ -35,6 +35,7 @@ class FakeOpener:
     def __init__(self, routes=None):
         self.routes = routes or {}
         self.calls = []
+        self.requests = []
 
     def add(self, url, status=200, body=b"", headers=None):
         self.routes.setdefault(url, []).append((status, headers or {}, body))
@@ -42,6 +43,7 @@ class FakeOpener:
     def open(self, request, timeout=None):
         url = request.full_url
         self.calls.append(url)
+        self.requests.append(request)
         if url not in self.routes:
             raise AssertionError(f"unrouted request (no real network in tests): {url}")
         queue = self.routes[url]
@@ -287,6 +289,51 @@ class SafetyTests(unittest.TestCase):
         http = xr.Http(resolver=public_resolver)
         self.assertTrue(
             any(isinstance(h, xr._NoRedirect) for h in http.opener.handlers)
+        )
+
+    def test_user_agent_is_selected_per_host_and_redirect_hop(self):
+        op = FakeOpener()
+        browser_urls = (
+            "https://search.yahoo.co.jp/realtime/api/v1/pagination",
+            "https://cdn.syndication.twimg.com/tweet-result",
+            "https://x.com/alice/status/1",
+            "https://fxtwitter.com/alice/feed.xml",
+        )
+        for url in browser_urls:
+            op.add(url, 200, b"{}")
+        op.add("https://api.fxtwitter.com/2/profile/alice/statuses", 200, b"{}")
+        op.add("https://API.FXTWITTER.COM/2/status/1", 200, b"{}")
+        op.add(
+            "https://x.com/redir",
+            302,
+            headers={"Location": "https://api.fxtwitter.com/redir"},
+        )
+        op.add(
+            "https://api.fxtwitter.com/redir",
+            302,
+            headers={"Location": "https://pbs.twimg.com/media/A.jpg"},
+        )
+        op.add("https://pbs.twimg.com/media/A.jpg", 200, b"ok")
+        http = make_http(op)
+        for url in browser_urls:
+            http.get(url)
+        http.get("https://api.fxtwitter.com/2/profile/alice/statuses")
+        http.get("https://API.FXTWITTER.COM/2/status/1")
+        http.get("https://x.com/redir")
+        got = [(r.full_url, r.get_header("User-agent")) for r in op.requests]
+        self.assertEqual(
+            got,
+            [(url, xr.USER_AGENT) for url in browser_urls]
+            + [
+                (
+                    "https://api.fxtwitter.com/2/profile/alice/statuses",
+                    xr.FX_API_USER_AGENT,
+                ),
+                ("https://API.FXTWITTER.COM/2/status/1", xr.FX_API_USER_AGENT),
+                ("https://x.com/redir", xr.USER_AGENT),
+                ("https://api.fxtwitter.com/redir", xr.FX_API_USER_AGENT),
+                ("https://pbs.twimg.com/media/A.jpg", xr.USER_AGENT),
+            ],
         )
 
 
