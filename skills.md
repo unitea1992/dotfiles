@@ -1,6 +1,6 @@
 # 入れている外のスキル
 
-外部スキルは原則 `npx skills` で導入・管理し、配布物の実体を `dotfiles` へコピーしない。導入状況は `npx skills list --global`（プロジェクト固有スキルも含めて見る場合は `npx skills list`）で確認する。
+外部スキルは原則 `npx skills` で導入・管理し、配布物の実体を `dotfiles` へコピーしない。導入状況は `npx skills list --global`（プロジェクト固有スキルも含めて見る場合は `npx skills list`）で確認する。自作の共有スキル（`skills/worker-routing/` 等）は `install` で各ハーネスへリンクする。
 
 ## 配置の線引き（グローバル vs プロジェクト）
 

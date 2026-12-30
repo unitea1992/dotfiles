@@ -32,6 +32,10 @@ link bin/codex-update-shim "$HOME/.local/libexec/orca-codex-update-shim"
 link bin/x-read "$HOME/.local/bin/x-read"
 # 公開 Instagram 単一投稿リーダー CLI（embed → og:image フォールバック）。標準ライブラリのみ。
 link bin/ig-read "$HOME/.local/bin/ig-read"
+# 共有スキル（正本は skills/worker-routing）。各ハーネスへリンクする。
+link skills/worker-routing "$HOME/.agents/skills/worker-routing"
+link skills/worker-routing "$HOME/.claude/skills/worker-routing"
+link skills/worker-routing "$HOME/.gemini/config/skills/worker-routing"
 
 # ホームの下の決まったフォルダ（Desktop・Documents など）を英語の名前にする。OS を日本語で入れると
 # 「デスクトップ」などになり、パスに日本語が混ざる。今の設定に英数字以外の名前があるときだけ動かす
