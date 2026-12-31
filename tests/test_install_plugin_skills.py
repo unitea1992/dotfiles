@@ -7,6 +7,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL = ROOT / "install"
 
+PLAIN_PATH = "/usr/bin:/bin"
+
 # プラグインの skills/ の見立て。alpha・beta はスキル、notskill は SKILL.md がないので対象外。
 PLUGIN_SKILLS = ["alpha", "beta"]
 HARNESS_ROOTS = [".dsh/skills", ".kiro/skills", ".codex/skills"]
@@ -19,6 +21,8 @@ def run_install(home: Path, src: Path, *args: str) -> subprocess.CompletedProces
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
         "PSTACK_SKILLS_SRC": str(src),
+        # ハーネスの有無は一時 HOME の中だけで決める（実行環境の codex 等に引きずられないように）。
+        "PATH": PLAIN_PATH,
     }
     return subprocess.run(
         [str(INSTALL), *args], capture_output=True, text=True, env=env, check=True
@@ -111,6 +115,18 @@ class PluginSkillsLinkTests(unittest.TestCase):
         self.assertTrue((self.home / ".codex" / "AGENTS.md").is_symlink())
         self.assertFalse((self.home / ".codex" / "skills").exists())
         self.assertNotIn("外部スキル ", res.stdout)
+
+    def test_codex_detected_by_codex_state_not_by_directory(self):
+        """install 自身が作る ~/.codex/AGENTS.md を Codex 導入済みと見なさない（2 回目以降も）。"""
+        for _ in range(3):
+            res = run_install(self.home, self.src)
+            self.assertTrue((self.home / ".codex" / "AGENTS.md").is_symlink())
+            self.assertFalse((self.home / ".codex" / "skills").exists())
+            self.assertNotIn(".codex/skills", res.stdout)
+        # Codex 固有の設定があれば導入済みと見なす。
+        (self.home / ".codex" / "config.toml").write_text("model = \"x\"\n")
+        run_install(self.home, self.src)
+        self.assertTrue((self.home / ".codex" / "skills" / "alpha").is_symlink())
 
     def test_missing_source_is_skipped(self):
         self.prepare_harnesses()

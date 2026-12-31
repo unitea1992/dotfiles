@@ -4,9 +4,16 @@
 set -euo pipefail
 here="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 dry=0; [ "${1:-}" = --dry-run ] && dry=1
-# 外部スキルのリンク先（下の link_plugin_skills）は、Codex 用の指示ファイルで ~/.codex ができる前の時点で決める。
+# ハーネスが入っているか。install 自身が置く ~/.codex/AGENTS.md で ~/.codex ができるため、
+# Codex はディレクトリの有無ではなく Codex 固有の状態（設定・認証・skills/）かコマンドで判定する。
+has_harness() {
+  case "$1" in
+    codex) [ -d "$HOME/.codex/skills" ] || [ -f "$HOME/.codex/config.toml" ] || [ -f "$HOME/.codex/auth.json" ] ;;
+    *) [ -d "$HOME/.$1" ] ;;
+  esac || command -v "$1" >/dev/null 2>&1
+}
 plugin_skill_targets=()
-for d in "$HOME/.dsh" "$HOME/.kiro" "$HOME/.codex"; do [ -d "$d" ] && plugin_skill_targets+=("$d/skills"); done
+for h in dsh kiro codex; do has_harness "$h" && plugin_skill_targets+=("$HOME/.$h/skills"); done
 
 link() {
   local src="$here/$1" dst="$2"
@@ -44,7 +51,7 @@ link skills/worker-routing "$HOME/.gemini/config/skills/worker-routing"
 # - 配布元（PSTACK_SKILLS_SRC で差し替え可能。既定は pstack プラグインの skills/）
 # - リンク先（プラグインをネイティブで読むハーネスには置かない）
 # - hooks/ は一切リンクしない（セッション開始時のフックは無効のまま）
-# 各ハーネスの親フォルダ（~/.dsh など）があるときだけ動く（入っていないマシンに痕跡を残さない）。
+# 各ハーネスが入っているときだけ動く（入っていないマシンに痕跡を残さない）。
 # 同名の実体・他へのリンクは上書きせず、配布元で名前が変わった・消えたリンクだけ外す。
 link_plugin_skills() {
   local src="${PSTACK_SKILLS_SRC:-$HOME/.gemini/config/plugins/pstack/skills}" name target dst prev kept
