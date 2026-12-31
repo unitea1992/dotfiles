@@ -16,6 +16,7 @@
 | `agents/AGENTS.md` | エージェント共通の指示（進め方・ADHD 配慮出力ルール・pstack ルーティング）。単一正本を Claude Code・Codex・pi へリンクする（Claude Code のグローバル指示は仕様上 `CLAUDE.md` 名が必要） | `~/.claude/CLAUDE.md`・`~/.codex/AGENTS.md`・`~/.pi/agent/AGENTS.md` |
 | `claude/rules/upstream-issues.md` | Claude Code に渡す決まり：外のリポジトリへの Issue・PR の出し方 | `~/.claude/rules/` に置く |
 | `skills/worker-routing/` | Orca 子ワーカー起動時にモデルルーター（`fleet-worker-start` / `fleet-route`）を案内する共有スキル（Shadow モード時は起動引数を変更せずログ記録のみ） | `~/.agents/skills/worker-routing`・`~/.claude/skills/worker-routing`・`~/.gemini/config/skills/worker-routing` |
+| `install`（外部スキルのリンク） | プラグイン配布の汎用スキル（pstack）を、プラグインを自前で読まない DSH・Kiro・Codex へリンクする。`~/.agents/skills`・`~/.claude/skills`・`~/.gemini/config/skills` には置かない（二重読み込み防止）。フック（`hooks/`）はリンクしない | `~/.dsh/skills/*`・`~/.kiro/skills/*`・`~/.codex/skills/*` |
 | `skills.md` | 外部スキルの配置・更新方針と導入済みグローバルスキル一覧（中身はコピーしない） | — |
 | `tools.md` | ツールの入れ方の一覧（mise・uv・cargo・go・npm・手置き） | — |
 
@@ -28,6 +29,8 @@ git clone https://github.com/unitea1992/dotfiles ~/projects/dotfiles
 ```
 
 `install` はリンクを張るだけ。前にあった物は `<名前>.before-dotfiles` に残す。`~/.bashrc`・`~/.profile`・`~/.gitconfig` はマシンごとのファイルなので、最後に表示される行を手で足す。Bash では `.profile` の末尾から `bash/login.sh` を読み、zsh を使う場合は `.zshenv` から同じファイルを読む。
+
+外部プラグイン配布のスキル（pstack）は、配布元（`~/.gemini/config/plugins/pstack/skills`）があるとき、DSH・Kiro・Codex の `skills/` へそれぞれリンクする。この 3 つが入っていないマシンでは何もしない。同名の実体や他へのリンクは上書きせず、配布元で消えたスキルのリンクだけ外す。配布元は `PSTACK_SKILLS_SRC` で変えられる。プラグインを自前で読む Antigravity と OpenCode、`~/.agents/skills`・`~/.claude/skills`・`~/.gemini/config/skills` には置かない。
 
 mise はリンクを張ったあと `mise install` で各バージョンを入れる。手で開くシェルでは既定で効く。止めるときは `MISE_ACTIVATE=0`（`bash/common.sh`）。login shell では shims が PATH に入るので、非対話の実行でもツールが名前で見える（`bash/login.sh`）。常駐の仕組み（systemd）には効かない。
 

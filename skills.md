@@ -11,6 +11,19 @@
 
 プロジェクトにローカル作成スキルがある場合は、`.agents/skills/` の実体・リンク先・各ハーネスの認識を合わせて確認する。
 
+## プラグイン配布スキル（pstack）のハーネス別の扱い
+
+`pstack` プラグイン（`~/.gemini/config/plugins/pstack`）の `skills/` は配布元を 1 つにして、ハーネスごとに読み方を変える。
+
+| ハーネス | 読み方 | 理由 |
+| --- | --- | --- |
+| Antigravity・OpenCode | プラグインを自前で読む（リンクしない） | プラグイン機構で `skills/` が最初から読めるため。リンクを足すと同じスキルが二重に出る |
+| DSH・Kiro・Codex | `install` が `~/.dsh/skills`・`~/.kiro/skills`・`~/.codex/skills` へ各スキルをリンク | プラグイン機構がないため。実体はコピーせず配布元の更新がそのまま効く |
+
+- 配布元は環境変数 `PSTACK_SKILLS_SRC` で変えられる（既定は `~/.gemini/config/plugins/pstack/skills`）。
+- プラグインの `hooks/`（セッション開始時のフック）はリンクしない。DSH・Kiro・Codex ではスキルだけを使い、フックは無効のままにする。
+- `~/.agents/skills`・`~/.claude/skills`・`~/.gemini/config/skills` には置かない。Claude Code と Antigravity はプラグイン経由で同じスキルを読むため、ここに置くと二重になる。
+
 ## 運用ルール（`--discover` を使わない）
 
 - `npx skills update --discover` は使わない。上流の新設スキルを一括追加して未使用スキルが混入するほか、上流リポジトリ内の同名重複（例：`kernel/skills` で `kernel-mcp` が `skills/` と `grok/skills/` に重複存在）による `SKILLS_SKILL_SKIPPED` 警告を招くため。
