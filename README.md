@@ -13,7 +13,7 @@
 | `git/hooks/pre-commit` | 全リポジトリでコミットの前に [betterleaks](https://github.com/betterleaks/betterleaks) でシークレットの混入をチェックする | `~/.config/git/hooks/pre-commit` |
 | `starship/starship.toml` | プロンプトの見た目 | `~/.config/starship.toml` |
 | `mise/config.toml` | 言語のバージョン（node・Python・Go・Rust）と Rust の必須コンポーネント | `~/.config/mise/config.toml` |
-| `agents/AGENTS.md` | エージェント共通の指示（進め方・ADHD 配慮出力ルール・pstack ルーティング）。単一正本を Claude Code・Codex・pi へリンクする（Claude Code のグローバル指示は仕様上 `CLAUDE.md` 名が必要） | `~/.claude/CLAUDE.md`・`~/.codex/AGENTS.md`・`~/.pi/agent/AGENTS.md` |
+| `agents/AGENTS.md` | エージェント共通の指示（進め方・返事の引き算・承認線引き・UIデザイン軸・pstack ルーティング）。単一正本を Claude Code・Codex・pi へリンクする（Claude Code のグローバル指示は仕様上 `CLAUDE.md` 名が必要） | `~/.claude/CLAUDE.md`・`~/.codex/AGENTS.md`・`~/.pi/agent/AGENTS.md` |
 | `claude/rules/upstream-issues.md` | Claude Code に渡す決まり：外のリポジトリへの Issue・PR の出し方 | `~/.claude/rules/` に置く |
 | `skills/worker-routing/` | Orca 子ワーカー起動時にモデルルーター（`fleet-worker-start` / `fleet-route`）を案内する共有スキル（Shadow モード時は起動引数を変更せずログ記録のみ） | `~/.agents/skills/worker-routing`・`~/.claude/skills/worker-routing`・`~/.gemini/config/skills/worker-routing` |
 | `install`（外部スキルのリンク） | プラグイン配布の汎用スキル（pstack）を、プラグインを自前で読まない DSH・Kiro・Codex へリンクする。`~/.agents/skills`・`~/.claude/skills`・`~/.gemini/config/skills` には置かない（二重読み込み防止）。フック（`hooks/`）はリンクしない | `~/.dsh/skills/*`・`~/.kiro/skills/*`・`~/.codex/skills/*` |
