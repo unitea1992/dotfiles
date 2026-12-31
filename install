@@ -4,6 +4,16 @@
 set -euo pipefail
 here="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)"
 dry=0; [ "${1:-}" = --dry-run ] && dry=1
+# ハーネスが入っているか。install 自身が置く ~/.codex/AGENTS.md で ~/.codex ができるため、
+# Codex はディレクトリの有無ではなく Codex 固有の状態（設定・認証・skills/）かコマンドで判定する。
+has_harness() {
+  case "$1" in
+    codex) [ -d "$HOME/.codex/skills" ] || [ -f "$HOME/.codex/config.toml" ] || [ -f "$HOME/.codex/auth.json" ] ;;
+    *) [ -d "$HOME/.$1" ] ;;
+  esac || command -v "$1" >/dev/null 2>&1
+}
+plugin_skill_targets=()
+for h in dsh kiro codex; do has_harness "$h" && plugin_skill_targets+=("$HOME/.$h/skills"); done
 
 link() {
   local src="$here/$1" dst="$2"
@@ -36,6 +46,40 @@ link bin/ig-read "$HOME/.local/bin/ig-read"
 link skills/worker-routing "$HOME/.agents/skills/worker-routing"
 link skills/worker-routing "$HOME/.claude/skills/worker-routing"
 link skills/worker-routing "$HOME/.gemini/config/skills/worker-routing"
+
+# 外部プラグイン配布の汎用スキル（正本はプラグイン側）を、ネイティブで読まないハーネスへだけリンクする。
+# - 配布元（PSTACK_SKILLS_SRC で差し替え可能。既定は pstack プラグインの skills/）
+# - リンク先（プラグインをネイティブで読むハーネスには置かない）
+# - hooks/ は一切リンクしない（セッション開始時のフックは無効のまま）
+# 各ハーネスが入っているときだけ動く（入っていないマシンに痕跡を残さない）。
+# 同名の実体・他へのリンクは上書きせず、配布元で名前が変わった・消えたリンクだけ外す。
+link_plugin_skills() {
+  local src="${PSTACK_SKILLS_SRC:-$HOME/.gemini/config/plugins/pstack/skills}" name target dst prev kept
+  [ -d "$src" ] || { echo "済み  外部スキル（配布元なし）"; return; }
+  src="$(readlink -f -- "$src")"
+  for target in "${plugin_skill_targets[@]}"; do
+    [ "$dry" = 1 ] || mkdir -p -- "$target"
+    kept=0
+    for prev in "$target"/* "$target"/.[!.]* "$target"/..?*; do
+      [ -L "$prev" ] || continue
+      case "$(readlink -f -- "$prev")" in "$src"/*) ;; *) continue ;; esac
+      name="${prev##*/}"
+      [ -f "$src/$name/SKILL.md" ] && continue
+      if [ "$dry" = 1 ]; then echo "外す  $prev"; else rm -- "$prev" && echo "外した $prev"; fi
+    done
+    for name in "$src"/*; do
+      [ -f "$name/SKILL.md" ] || continue
+      name="${name##*/}"
+      dst="$target/$name"
+      if [ "$(readlink -f -- "$dst" 2>/dev/null)" = "$src/$name" ]; then kept=$((kept + 1)); continue; fi
+      if [ -e "$dst" ] || [ -L "$dst" ]; then echo "残す  $dst（上書きしない）"; continue; fi
+      if [ "$dry" = 1 ]; then echo "張る  $dst -> $src/$name"; continue; fi
+      ln -s -- "$src/$name" "$dst" && echo "張った $dst -> $src/$name"
+    done
+    echo "済み  $target（外部スキル $kept 件）"
+  done
+}
+link_plugin_skills
 
 # ホームの下の決まったフォルダ（Desktop・Documents など）を英語の名前にする。OS を日本語で入れると
 # 「デスクトップ」などになり、パスに日本語が混ざる。今の設定に英数字以外の名前があるときだけ動かす
